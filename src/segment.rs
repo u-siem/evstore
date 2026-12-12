@@ -1816,6 +1816,61 @@ mod tests {
         );
     }
 
+    /// The rows of `tests/fixtures/segment-v2.evs`.
+    fn golden_rows() -> Vec<Record> {
+        (0..10_500i64)
+            .map(|i| {
+                let mut r = Record::new(1_000 + i * 3)
+                    .with("host", Value::Str(format!("Host{}", i % 7)))
+                    .with("n", Value::I64(i * 5 - 20_000));
+                if i % 2 == 0 {
+                    r.push("msg", Value::Str(format!("m{i}")));
+                }
+                if i % 3 == 0 {
+                    r.push("tag", Value::Str("a".into()));
+                    r.push("tag", Value::Str("B".into()));
+                }
+                if i % 5 == 0 {
+                    r.push("f", Value::F64(i as f64 / 4.0));
+                    r.push("t", Value::Time(i));
+                    r.push("b", Value::Bool(i % 2 == 0));
+                    r.push("u", Value::U64(u64::MAX - i as u64));
+                    r.push("raw", Value::Bytes(vec![i as u8; 2]));
+                    r.push("ip", Value::Ip(i as u128));
+                }
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_format_v2_golden_file() {
+        // Written by the format-v2 writer (2,048-row chunks, postings) before
+        // format v3; it must stay readable.
+        let bytes = include_bytes!("../tests/fixtures/segment-v2.evs").to_vec();
+        assert_eq!(&bytes[4..6], &2u16.to_le_bytes());
+        let seg =
+            Segment::from_bytes(Path::new("segment-v2.evs"), SegmentBytes::Owned(bytes)).unwrap();
+        let got: Vec<Record> = read_all(&seg).into_iter().map(sorted_fields).collect();
+        let want: Vec<Record> = golden_rows().into_iter().map(sorted_fields).collect();
+        assert_eq!(got, want);
+        let host = seg.field_indexes("host")[0];
+        assert!(seg.field_postings(host).unwrap().is_some());
+        let segs = [std::sync::Arc::new(seg)];
+        let q = crate::query::Query {
+            filter: crate::query::Filter::field(
+                "host",
+                crate::query::FieldOp::Eq(Value::Str("HOST3".into())),
+            ),
+            limit: Some(5),
+            ..crate::query::Query::default()
+        };
+        let ts: Vec<i64> = crate::query::execute(&segs, &[], &q)
+            .map(|r| r.unwrap().ts)
+            .collect();
+        assert_eq!(ts, vec![1_009, 1_030, 1_051, 1_072, 1_093]);
+    }
+
     /// Builds a v1 file by hand, following the M2 layout.
     fn v1_fixture() -> Vec<u8> {
         let mut file = Vec::new();
