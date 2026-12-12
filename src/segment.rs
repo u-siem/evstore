@@ -273,6 +273,15 @@ impl Column {
         self.offsets[row] as usize..self.offsets[row + 1] as usize
     }
 
+    /// Value `i` with dictionary codes left as `U64` codes (for comparisons
+    /// that have no dictionary at hand).
+    pub(crate) fn value_raw(&self, i: usize) -> Value {
+        match &self.data {
+            ColData::Str(v) => Value::U64(u64::from(v[i])),
+            _ => self.value(i, None),
+        }
+    }
+
     /// Materializes value `i`; dictionary codes are looked up in `dict`,
     /// which must be the column's field dictionary.
     pub(crate) fn value(&self, i: usize, dict: Option<&Dict>) -> Value {
@@ -1092,6 +1101,20 @@ impl Segment {
             .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
     }
 
+    /// Decodes column `col` of chunk `c` for the `selected` rows only (see
+    /// [`decode_column_rows`]).
+    pub(crate) fn column_rows(&self, c: usize, col: usize, selected: &[usize]) -> Result<Column> {
+        let chunk = &self.chunks[c];
+        let meta = &chunk.columns[col];
+        let ty = self.fields[meta.field as usize].1;
+        let dict_len = self.storage[meta.field as usize]
+            .dict
+            .map(|d| d.len as usize);
+        let raw = self.block(&meta.block)?;
+        decode_column_rows(&raw, chunk.rows, ty, dict_len, selected)
+            .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
+    }
+
     /// Indexes into `fields` whose name is `name`.
     pub(crate) fn field_indexes(&self, name: &str) -> Vec<u32> {
         self.fields
@@ -1168,6 +1191,150 @@ pub(crate) fn decode_column(
         return Err(DecodeError("trailing bytes in column"));
     }
     Ok(Column { ty, offsets, data })
+}
+
+/// Decodes the values of only the `selected` rows (ascending, each below
+/// `rows`) of a column block.
+///
+/// The result indexes like [`decode_column`]: `range(r)` works for every
+/// row `r` of the chunk, and rows that were not selected have no values.
+/// Every count is read, and values are walked up to the last selected row,
+/// so the structure up to there (counts, lengths) is checked as by a full
+/// decode. The *contents* of skipped values (dictionary code range, UTF-8,
+/// booleans) and the bytes after the last selected row go unchecked; the
+/// block's CRC32 already covers them, and a decode that succeeds fully
+/// always succeeds sparsely with the same values.
+pub(crate) fn decode_column_rows(
+    raw: &[u8],
+    rows: u32,
+    ty: ValueType,
+    dict_len: Option<usize>,
+    selected: &[usize],
+) -> DResult<Column> {
+    let mut r = Reader::new(raw);
+    let n_rows = rows as usize;
+    // One count byte at least per row: bound the allocation.
+    if n_rows > r.remaining() {
+        return Err(DecodeError("row count exceeds column block"));
+    }
+    let mut keep = vec![false; n_rows];
+    for &s in selected {
+        *keep
+            .get_mut(s)
+            .ok_or(DecodeError("selected row out of range"))? = true;
+    }
+    let mut counts = Vec::with_capacity(n_rows);
+    let mut offsets = Vec::with_capacity(n_rows + 1);
+    let (mut total, mut kept) = (0u32, 0u32);
+    offsets.push(0);
+    for k in &keep {
+        let n = u32::try_from(r.uvarint()?).map_err(|_| DecodeError("count overflow"))?;
+        total = total.checked_add(n).ok_or(DecodeError("count overflow"))?;
+        if *k {
+            kept += n;
+        }
+        counts.push(n);
+        offsets.push(kept);
+    }
+    // Every value takes at least one byte.
+    if total as usize > r.remaining() {
+        return Err(DecodeError("value count exceeds data"));
+    }
+    // Values after the last selected row are never read.
+    let end = selected.iter().max().map_or(0, |s| s + 1);
+    counts.truncate(end);
+    keep.truncate(end);
+    let cap = kept as usize;
+    let data = match ty {
+        ValueType::Str => {
+            if let Some(len) = dict_len {
+                ColData::Str(walk(&mut r, &counts, &keep, cap, |r, k| {
+                    let c = r.uvarint()?;
+                    if !k {
+                        return Ok(None);
+                    }
+                    u32::try_from(c)
+                        .ok()
+                        .filter(|c| (*c as usize) < len)
+                        .map(Some)
+                        .ok_or(DecodeError("dictionary code out of range"))
+                })?)
+            } else {
+                let strs = walk(&mut r, &counts, &keep, cap, |r, k| {
+                    let b = r.lp_bytes()?;
+                    if !k {
+                        return Ok(None);
+                    }
+                    std::str::from_utf8(b)
+                        .map(Some)
+                        .map_err(|_| DecodeError("invalid UTF-8"))
+                })?;
+                let mut v = PlainStrings::default();
+                v.data.reserve(strs.iter().map(|s| s.len()).sum());
+                for s in strs {
+                    v.push(s);
+                }
+                ColData::Plain(v)
+            }
+        }
+        ValueType::I64 | ValueType::Time => {
+            ColData::Int(walk(&mut r, &counts, &keep, cap, |r, k| {
+                let x = r.ivarint()?;
+                Ok(k.then_some(x))
+            })?)
+        }
+        ValueType::U64 => ColData::U64(walk(&mut r, &counts, &keep, cap, |r, k| {
+            let x = r.uvarint()?;
+            Ok(k.then_some(x))
+        })?),
+        ValueType::F64 => ColData::F64(walk(&mut r, &counts, &keep, cap, |r, k| {
+            let x = r.f64()?;
+            Ok(k.then_some(x))
+        })?),
+        ValueType::Bool => ColData::Bool(walk(&mut r, &counts, &keep, cap, |r, k| {
+            let b = r.u8()?;
+            if !k {
+                return Ok(None);
+            }
+            match b {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(DecodeError("invalid bool")),
+            }
+        })?),
+        ValueType::Bytes => ColData::Bytes(walk(&mut r, &counts, &keep, cap, |r, k| {
+            let b = r.lp_bytes()?;
+            Ok(k.then(|| b.to_vec()))
+        })?),
+        ValueType::Ip => ColData::Ip(walk(&mut r, &counts, &keep, cap, |r, k| {
+            let x = r.u128()?;
+            Ok(k.then_some(x))
+        })?),
+    };
+    if end == n_rows && !r.is_empty() {
+        return Err(DecodeError("trailing bytes in column"));
+    }
+    Ok(Column { ty, offsets, data })
+}
+
+/// Reads every value of a column (`counts[row]` per row), keeping what `f`
+/// returns for rows marked in `keep`.
+fn walk<'a, T>(
+    r: &mut Reader<'a>,
+    counts: &[u32],
+    keep: &[bool],
+    cap: usize,
+    mut f: impl FnMut(&mut Reader<'a>, bool) -> DResult<Option<T>>,
+) -> DResult<Vec<T>> {
+    let mut out = Vec::with_capacity(cap);
+    for (n, k) in counts.iter().zip(keep) {
+        for _ in 0..*n {
+            if let Some(v) = f(r, *k)? {
+                out.push(v);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_footer(footer: &[u8], version: u16) -> DResult<Footer> {
@@ -1470,6 +1637,45 @@ mod tests {
                 r
             })
             .collect()
+    }
+
+    #[test]
+    fn sparse_column_decode_matches_full_decode() {
+        let dir = TempDir::new("seg-sparse");
+        let path = dir.path().join(segment_file_name(1));
+        let rows = sample_rows();
+        let refs: Vec<&Record> = rows.iter().collect();
+        write_segment(&path, &refs, 3, 512).unwrap();
+        let seg = Segment::open(&path).unwrap();
+        let mut rng = crate::test_util::Rng::new(11);
+        for c in 0..seg.chunks.len() {
+            let n = seg.chunks[c].rows as usize;
+            for col in 0..seg.chunks[c].columns.len() {
+                let full = seg.column(c, col).unwrap();
+                let field = seg.chunks[c].columns[col].field;
+                let dict = seg.field_dict(field).unwrap();
+                for pick in [0u64, 1, 10, 50, 100] {
+                    let selected: Vec<usize> = (0..n)
+                        .filter(|_| pick == 100 || rng.below(100) < pick)
+                        .collect();
+                    let sparse = seg.column_rows(c, col, &selected).unwrap();
+                    assert_eq!(sparse.offsets.len(), n + 1);
+                    for r in 0..n {
+                        let got: Vec<Value> =
+                            sparse.range(r).map(|i| sparse.value(i, dict)).collect();
+                        if selected.binary_search(&r).is_ok() {
+                            let want: Vec<Value> =
+                                full.range(r).map(|i| full.value(i, dict)).collect();
+                            assert_eq!(got, want, "chunk {c} column {col} row {r}");
+                        } else {
+                            assert!(got.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        // A selection past the chunk is an error, not a panic.
+        assert!(seg.column_rows(0, 0, &[usize::MAX]).is_err());
     }
 
     #[test]

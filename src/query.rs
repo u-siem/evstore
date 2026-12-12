@@ -760,6 +760,12 @@ pub(crate) fn collect_fields(plan: &Plan, out: &mut Vec<u32>) {
     }
 }
 
+/// Rows emitted from a chunk at or below `1 / SPARSE_DIVISOR` of its rows are
+/// materialized from sparse column decodes ([`decode_column_rows`]).
+///
+/// [`decode_column_rows`]: crate::segment::decode_column_rows
+const SPARSE_DIVISOR: usize = 4;
+
 /// Decoded columns of one chunk, keyed by segment field index.
 pub(crate) struct ChunkData {
     pub columns: HashMap<u32, Column>,
@@ -782,6 +788,20 @@ impl ChunkData {
         chunk: usize,
         wanted: Option<&[u32]>,
     ) -> Result<()> {
+        self.load_rows(seg, chunk, wanted, None)
+    }
+
+    /// Like [`load`](Self::load), but when `rows` (ascending chunk row
+    /// indexes) is a small part of the chunk, newly loaded columns hold the
+    /// values of those rows only. Columns already loaded stay whole.
+    pub(crate) fn load_rows(
+        &mut self,
+        seg: &Segment,
+        chunk: usize,
+        wanted: Option<&[u32]>,
+        rows: Option<&[usize]>,
+    ) -> Result<()> {
+        let sparse = rows.filter(|r| r.len() * SPARSE_DIVISOR <= seg.chunks[chunk].rows as usize);
         for (i, col) in seg.chunks[chunk].columns.iter().enumerate() {
             if wanted.is_some_and(|w| !w.contains(&col.field)) {
                 continue;
@@ -793,7 +813,10 @@ impl ChunkData {
             } else if let std::collections::hash_map::Entry::Vacant(slot) =
                 self.columns.entry(col.field)
             {
-                slot.insert(seg.column(chunk, i)?);
+                slot.insert(match sparse {
+                    Some(rows) => seg.column_rows(chunk, i, rows)?,
+                    None => seg.column(chunk, i)?,
+                });
             }
         }
         Ok(())
@@ -1002,9 +1025,10 @@ impl SegmentScan {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        // Late materialization: decode the remaining columns only now.
+        // Late materialization: decode the remaining columns only now, and
+        // only for the emitted rows when they are few.
         let wanted = self.proj.as_ref().map(|(_, ids)| ids.as_slice());
-        data.load(seg, c, wanted)?;
+        data.load_rows(seg, c, wanted, Some(&rows))?;
         let all = data;
         let chunk = &seg.chunks[c];
         let mut columns = Vec::with_capacity(chunk.columns.len());

@@ -13,7 +13,8 @@ use crate::directory::Manifest;
 use crate::model::ValueType;
 use crate::query::{ANY_FIELD, FieldOp, Filter, Query};
 use crate::segment::{
-    Segment, SegmentBytes, decode_column, decode_dict, decode_timestamps, parse_footer,
+    Segment, SegmentBytes, decode_column, decode_column_rows, decode_dict, decode_timestamps,
+    parse_footer,
 };
 use crate::{AggQuery, GroupBy, Metric, Value};
 
@@ -57,7 +58,29 @@ pub fn segment_block(data: &[u8]) -> bool {
         2 => {
             let ty = ValueType::from_tag(kind / 4 % 8 + 1).unwrap_or(ValueType::Str);
             let dict = (kind & 0x80 != 0).then_some(usize::from(*a));
-            decode_column(raw, rows, ty, dict).is_ok()
+            let full = decode_column(raw, rows, ty, dict);
+            // A sparse decode of some rows must agree with the full decode
+            // on those rows whenever the full decode succeeds.
+            let selected: Vec<usize> = (0..rows as usize)
+                .filter(|r| (r * 31 + usize::from(*b)) % 3 == 0)
+                .collect();
+            let sparse = decode_column_rows(raw, rows, ty, dict, &selected);
+            if let Ok(full) = &full {
+                let sparse = sparse.expect("sparse decode fails where the full one succeeds");
+                for &r in &selected {
+                    // Debug form, so that NaN equals NaN.
+                    let a: Vec<String> = full
+                        .range(r)
+                        .map(|i| format!("{:?}", full.value_raw(i)))
+                        .collect();
+                    let b: Vec<String> = sparse
+                        .range(r)
+                        .map(|i| format!("{:?}", sparse.value_raw(i)))
+                        .collect();
+                    assert_eq!(a, b, "row {r}");
+                }
+            }
+            full.is_ok()
         }
         _ => crate::index::decode_postings(raw, usize::from(*a)).is_ok(),
     }

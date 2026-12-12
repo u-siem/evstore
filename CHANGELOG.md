@@ -18,6 +18,14 @@ with no prefix (`0.1.0`).
 
 ### Changed
 
+- Searches decode only the emitted rows of a chunk's late-materialized
+  columns when they are at most a quarter of the chunk: other values are
+  skipped without being copied or validated, and nothing after the last
+  emitted row is walked. Measured on tmpfs on a 525k-event sandbox run with
+  1,024-row chunks: a point read takes 0.24–0.29 ms instead of 0.38, and a
+  page of 100 events of a rare kind 6.3–7.4 ms instead of 8.6. Full scans
+  are unchanged. The `segment_block` fuzz entry point checks the sparse
+  decoder against the full one.
 - Faster segment builds (flushes and compactions), with byte-identical
   output. The dictionary-or-plain choice stops tracking a field's distinct
   values once it is provably plain, and pre-sizes the set of a

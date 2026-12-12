@@ -367,7 +367,11 @@ Numbers, times and IPs have zone maps only, no inverted index.
 
 **Late materialization.** Only the columns the filter reads are decoded
 first. The rest of the row is decoded only for matches, and with
-`Query::fields` only the named columns are. The in-memory buffer is always
+`Query::fields` only the named columns are. When a chunk emits at most a
+quarter of its rows (a point read, a page of a rare term), those columns
+are decoded for the emitted rows only: other values are skipped, not
+copied or validated, and nothing past the last emitted row is read. Each
+column block is still decompressed whole. The in-memory buffer is always
 filtered record by record.
 
 Measured numbers for each query shape are in
