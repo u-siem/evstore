@@ -49,4 +49,4 @@ Differences under about 10 % are within the noise of this host.
 - `flush_bytes: 128 << 20` (unchanged);
 - for disk-bound deployments, `zstd_level: 9` saves another 15 % of disk for about 1.3 s more store time per 525k events.
 
-The crate's defaults (4,096-row chunks, level 3, 8 MiB flushes, level 9 at compaction) are tuned for the streaming SIEM profile and are not changed by this spike; level 1 against 3 has not been measured on SIEM data.
+The crate's defaults (4,096-row chunks, level 3, 8 MiB flushes, level 9 at compaction) are tuned for the streaming SIEM profile and are not changed by this spike. On the synthetic SIEM store of `benches/query.rs` (420k records, 4,096-row chunks, flush and compaction both at the tested level), level 1 against 3 was 1.8 % smaller and about 15 % faster to build, but 1–7 % slower on most query shapes. Not better on every axis, so the default stays at 3.
