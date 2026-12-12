@@ -9,6 +9,12 @@ with no prefix (`0.1.0`).
 
 ### Added
 
+- Exact string matching: `FieldOp::EqExact` and `FieldOp::InExact` compare
+  strings byte for byte (other types as `Eq`/`In`). They use the same
+  dictionaries, zone maps and postings, so exact filters on dictionary
+  fields are decided by the postings alone and a `limit` pushes down.
+  **Breaking** for exhaustive matches: `FieldOp` and `Filter` are now
+  `#[non_exhaustive]`.
 - Opt-in cache of decompressed segment blocks: `CacheBudget::new(bytes)`
   passed as `Options::block_cache` (default `None`, no cache). Each
   `Store` or `ReadOnlyStore` keeps its own least-recently-used blocks,

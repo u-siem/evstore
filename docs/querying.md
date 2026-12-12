@@ -122,13 +122,17 @@ pub enum Filter {
 ```
 
 `Filter::field(name, op)` is the only constructor helper. Build `And`, `Or`
-and `Not` with the variants directly.
+and `Not` with the variants directly. `Filter` and `FieldOp` are
+`#[non_exhaustive]`: new variants may come in minor releases, so a `match`
+on them needs a wildcard arm.
 
 | `FieldOp` | Matches when a value of the field … |
 |---|---|
 | `Exists` | exists, of any type |
 | `Eq(v)` | equals `v` |
 | `In(vec![a, b])` | equals any of them |
+| `EqExact(v)` | equals `v`, strings compared byte for byte (case-sensitive) |
+| `InExact(vec![a, b])` | equals any of them, as `EqExact` |
 | `Prefix(s)` | is a string starting with `s` |
 | `Contains(s)` | is a string containing `s` |
 | `Glob(p)` | is a string matching `p` as a whole: `*` is any run, `?` one character, no escaping |
@@ -180,9 +184,15 @@ field **multi-valued**.
 
 ### Strings
 
-- Strings always compare **case-insensitively**, with full Unicode
-  lowercasing. This covers `Eq`, `In`, `Prefix`, `Contains`, `Glob` and
-  string `Range`.
+- Strings compare **case-insensitively**, with full Unicode lowercasing.
+  This covers `Eq`, `In`, `Prefix`, `Contains`, `Glob` and string `Range`.
+- **Exact matching.** `EqExact` and `InExact` compare strings byte for byte:
+  `EqExact(Str("NtOpenKey"))` does not match `"ntopenkey"`. They use the
+  same dictionaries, zone maps and postings as `Eq` and `In` (a dictionary
+  holds each spelling as its own entry), so a filter of exact leaves on
+  dictionary fields is still decided by the postings alone, and a `limit`
+  stops the scan as early as with `Eq`. Other value types compare as in
+  `Eq`.
 - A string `Range` compares the lowercased forms byte by byte.
 - `Prefix`, `Contains` and `Glob` only ever match string values.
 - `Bytes` compare exactly.

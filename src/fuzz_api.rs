@@ -115,6 +115,10 @@ pub fn segment_file(data: Vec<u8>) {
             FieldOp::Eq(Value::Str("a".into())),
         ));
         filters.push(Filter::field(name.clone(), FieldOp::Eq(Value::I64(1))));
+        filters.push(Filter::field(
+            name.clone(),
+            FieldOp::EqExact(Value::Str("A".into())),
+        ));
     }
     for filter in filters {
         let q = Query {

@@ -50,6 +50,7 @@ pub const ANY_FIELD: &str = "@any";
 
 /// A boolean filter over record fields.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Filter {
     /// Matches everything.
     #[default]
@@ -137,7 +138,12 @@ impl RecordFilter {
 }
 
 /// Predicate on the values of one field.
+///
+/// String comparisons fold case, except in [`EqExact`](FieldOp::EqExact)
+/// and [`InExact`](FieldOp::InExact). New operators may be added in minor
+/// releases.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FieldOp {
     /// The field has at least one value.
     Exists,
@@ -145,6 +151,12 @@ pub enum FieldOp {
     Eq(Value),
     /// A value equals any literal.
     In(Vec<Value>),
+    /// Like [`Eq`](FieldOp::Eq), but a string literal matches only the same
+    /// bytes (case-sensitive). Other types compare as in `Eq`.
+    EqExact(Value),
+    /// Like [`In`](FieldOp::In), with the comparisons of
+    /// [`EqExact`](FieldOp::EqExact).
+    InExact(Vec<Value>),
     /// A string value starts with the prefix.
     Prefix(String),
     /// A value lies within the bounds (`bool` = inclusive).
@@ -338,7 +350,25 @@ impl CompiledOp {
         }
     }
 
-    /// Matches a lowercase string value.
+    /// Matches a string value, given as written (`orig`) and, when the
+    /// caller has it, lowercase. Exact operators compare `orig`; the others
+    /// compare the lowercase form.
+    fn matches_string(&self, orig: &str, lower: Option<&str>) -> bool {
+        match &self.op {
+            FieldOp::EqExact(Value::Str(lit)) => orig == lit,
+            FieldOp::EqExact(_) => false,
+            FieldOp::InExact(lits) => lits.iter().any(|l| matches!(l, Value::Str(s) if s == orig)),
+            _ => match lower {
+                Some(l) => self.matches_lower(l),
+                None => with_lower(orig, |l| self.matches_lower(l)),
+            },
+        }
+    }
+
+    /// Matches a lowercase string value (never called for exact operators,
+    /// which need the original form: see [`matches_string`]).
+    ///
+    /// [`matches_string`]: Self::matches_string
     fn matches_lower(&self, s: &str) -> bool {
         match &self.op {
             FieldOp::Exists => true,
@@ -368,18 +398,22 @@ impl CompiledOp {
                 ok_lo && ok_hi
             }
             FieldOp::HasType(t) => *t == ValueType::Str,
-            FieldOp::Eq(_) | FieldOp::Cidr { .. } => false,
+            FieldOp::Eq(_) | FieldOp::Cidr { .. } | FieldOp::EqExact(_) | FieldOp::InExact(_) => {
+                false
+            }
         }
     }
 
     fn matches_value(&self, v: &Value) -> bool {
         if let Value::Str(s) = v {
-            return with_lower(s, |l| self.matches_lower(l));
+            return self.matches_string(s, None);
         }
         match &self.op {
             FieldOp::Exists => true,
-            FieldOp::Eq(lit) => compare(v, lit) == Some(Ordering::Equal),
-            FieldOp::In(lits) => lits.iter().any(|l| compare(v, l) == Some(Ordering::Equal)),
+            FieldOp::Eq(lit) | FieldOp::EqExact(lit) => compare(v, lit) == Some(Ordering::Equal),
+            FieldOp::In(lits) | FieldOp::InExact(lits) => {
+                lits.iter().any(|l| compare(v, l) == Some(Ordering::Equal))
+            }
             FieldOp::Range { lower, upper } => range_ok(v, lower.as_ref(), upper.as_ref()),
             FieldOp::Cidr { lo, hi } => matches!(v, Value::Ip(ip) if ip >= lo && ip <= hi),
             FieldOp::HasType(t) => v.value_type() == *t,
@@ -391,8 +425,8 @@ impl CompiledOp {
     fn may_match_range(&self, lo: &Value, hi: &Value) -> bool {
         match &self.op {
             FieldOp::Exists => true,
-            FieldOp::Eq(lit) => within(lit, lo, hi),
-            FieldOp::In(lits) => lits.iter().any(|l| within(l, lo, hi)),
+            FieldOp::Eq(lit) | FieldOp::EqExact(lit) => within(lit, lo, hi),
+            FieldOp::In(lits) | FieldOp::InExact(lits) => lits.iter().any(|l| within(l, lo, hi)),
             FieldOp::Range { lower, upper } => {
                 let lo_ok = match lower {
                     None => true,
@@ -605,7 +639,7 @@ pub(crate) fn compile(filter: &Filter, seg: &Segment) -> Result<Plan> {
                 };
                 let hits: Vec<bool> = (0..u32::try_from(dict.len())
                     .expect("dictionary sizes are u32"))
-                    .map(|c| op.matches_lower(dict.lower(c)))
+                    .map(|c| op.matches_string(dict.get(c), Some(dict.lower(c))))
                     .collect();
                 let mut sums = Vec::with_capacity(hits.len() + 1);
                 let mut acc = 0u32;
@@ -857,7 +891,7 @@ pub(crate) fn eval(plan: &Plan, data: &ChunkData, row: usize) -> bool {
                         .is_some_and(|m| codes[range].iter().any(|c| m.hits[*c as usize])),
                     ColData::Plain(v) => range
                         .into_iter()
-                        .any(|i| with_lower(v.get(i), |l| leaf.op.matches_lower(l))),
+                        .any(|i| leaf.op.matches_string(v.get(i), None)),
                     ColData::Int(v) => {
                         let time = col.ty == ValueType::Time;
                         v[range].iter().any(|x| {
@@ -1531,6 +1565,104 @@ pub(crate) mod tests {
             upper: None,
         };
         assert!(!f("port", range).matches(&r));
+
+        // Exact operators: strings byte for byte, numbers as `Eq`.
+        let exact = |s: &str| FieldOp::EqExact(Value::Str(s.into()));
+        assert!(f("user", exact("Admin")).matches(&r));
+        assert!(!f("user", exact("admin")).matches(&r));
+        assert!(!f("user", exact("ADMIN")).matches(&r));
+        assert!(f("tag", exact("y")).matches(&r));
+        assert!(f(ANY_FIELD, exact("Admin")).matches(&r));
+        assert!(!f(ANY_FIELD, exact("Adm")).matches(&r));
+        assert!(f("port", FieldOp::EqExact(Value::U64(443))).matches(&r));
+        assert!(!f("port", exact("443")).matches(&r));
+        let one_of =
+            |v: &[&str]| FieldOp::InExact(v.iter().map(|s| Value::Str((*s).into())).collect());
+        assert!(f("user", one_of(&["root", "Admin"])).matches(&r));
+        assert!(!f("user", one_of(&["root", "admin"])).matches(&r));
+        assert!(!f("user", FieldOp::InExact(vec![])).matches(&r));
+    }
+
+    /// Exact operators through segments: dictionary fields with postings
+    /// (decided exactly by them), plain fields, multi-valued fields.
+    #[test]
+    fn exact_matching_in_segments() {
+        let dir = TempDir::new("query-exact");
+        let path = dir.path().join(segment_file_name(1));
+        let kinds = [
+            "NtOpenKey",
+            "ntopenkey",
+            "NTOPENKEY",
+            "reg.open",
+            "Reg.Open",
+        ];
+        let rows: Vec<Record> = (0..12_000i64)
+            .map(|i| {
+                let mut r = Record::new(i)
+                    .with("kind", Value::Str(kinds[i as usize % kinds.len()].into()))
+                    .with("msg", Value::Str(format!("Message {i}")));
+                if i % 7 == 0 {
+                    r.push("kind", Value::Str("Extra".into()));
+                }
+                r
+            })
+            .collect();
+        write_segment(&path, &rows.iter().collect::<Vec<_>>(), 3, 1024).unwrap();
+        let segs = vec![Arc::new(Segment::open(&path).unwrap())];
+        assert!(segs[0].field_postings(0).unwrap().is_some());
+        let count = |filter: Filter, limit: Option<usize>| -> Vec<i64> {
+            let q = Query {
+                filter,
+                limit,
+                ..Query::default()
+            };
+            execute(&segs, &[], &q).map(|r| r.unwrap().ts).collect()
+        };
+        let want = |pred: &dyn Fn(&Record) -> bool| -> Vec<i64> {
+            rows.iter().filter(|r| pred(r)).map(|r| r.ts).collect()
+        };
+        let has = |r: &Record, s: &str| r.values("kind").any(|v| v == &Value::Str(s.into()));
+        assert_eq!(
+            count(
+                Filter::field("kind", FieldOp::EqExact(Value::Str("NtOpenKey".into()))),
+                None
+            ),
+            want(&|r| has(r, "NtOpenKey"))
+        );
+        assert_eq!(
+            count(
+                Filter::field(
+                    "kind",
+                    FieldOp::InExact(vec![
+                        Value::Str("reg.open".into()),
+                        Value::Str("Extra".into())
+                    ])
+                ),
+                None
+            ),
+            want(&|r| has(r, "reg.open") || has(r, "Extra"))
+        );
+        // The limit pushes down: the first 100 exact matches, nothing else.
+        let first = count(
+            Filter::field("kind", FieldOp::EqExact(Value::Str("Reg.Open".into()))),
+            Some(100),
+        );
+        assert_eq!(first, want(&|r| has(r, "Reg.Open"))[..100].to_vec());
+        // Plain field.
+        assert_eq!(
+            count(
+                Filter::field("msg", FieldOp::EqExact(Value::Str("Message 42".into()))),
+                None
+            ),
+            vec![42]
+        );
+        assert!(
+            count(
+                Filter::field("msg", FieldOp::EqExact(Value::Str("message 42".into()))),
+                None
+            )
+            .is_empty()
+        );
     }
 
     // ---- oracle test: segment execution vs. `Filter::matches` ----
@@ -1587,8 +1719,35 @@ pub(crate) mod tests {
 
     pub(crate) fn random_filter(rng: &mut Rng, depth: u32) -> Filter {
         let leaf = |rng: &mut Rng| -> Filter {
-            let pick = rng.below(13);
+            let pick = rng.below(16);
             match pick {
+                13 => {
+                    // As written or with its case changed: only the former
+                    // matches exactly.
+                    let h = *rng.pick(&HOSTS);
+                    let lit = if rng.chance(50) {
+                        h.to_string()
+                    } else {
+                        h.to_lowercase()
+                    };
+                    Filter::field("host", FieldOp::EqExact(Value::Str(lit)))
+                }
+                14 => Filter::field(
+                    "user",
+                    FieldOp::InExact(vec![
+                        Value::Str((*rng.pick(&USERS)).into()),
+                        Value::Str(rng.pick(&USERS).to_uppercase()),
+                        Value::I64(1),
+                    ]),
+                ),
+                15 => Filter::field(
+                    *rng.pick(&["port", "message", ANY_FIELD]),
+                    FieldOp::EqExact(if rng.chance(50) {
+                        Value::U64(rng.below(70_000))
+                    } else {
+                        Value::Str((*rng.pick(&["root", "Root", "web01"])).into())
+                    }),
+                ),
                 0 => Filter::field(
                     *rng.pick(&["host", "user", "missing", "blob"]),
                     FieldOp::Exists,
