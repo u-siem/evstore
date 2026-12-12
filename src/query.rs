@@ -760,8 +760,9 @@ pub(crate) fn collect_fields(plan: &Plan, out: &mut Vec<u32>) {
     }
 }
 
-/// Rows emitted from a chunk at or below `1 / SPARSE_DIVISOR` of its rows are
-/// materialized from sparse column decodes ([`decode_column_rows`]).
+/// A batch of at most `1 / SPARSE_DIVISOR` of a chunk's rows decodes its
+/// columns for those rows only ([`decode_column_rows`]); larger batches
+/// decode whole columns.
 ///
 /// [`decode_column_rows`]: crate::segment::decode_column_rows
 const SPARSE_DIVISOR: usize = 4;
@@ -788,20 +789,6 @@ impl ChunkData {
         chunk: usize,
         wanted: Option<&[u32]>,
     ) -> Result<()> {
-        self.load_rows(seg, chunk, wanted, None)
-    }
-
-    /// Like [`load`](Self::load), but when `rows` (ascending chunk row
-    /// indexes) is a small part of the chunk, newly loaded columns hold the
-    /// values of those rows only. Columns already loaded stay whole.
-    pub(crate) fn load_rows(
-        &mut self,
-        seg: &Segment,
-        chunk: usize,
-        wanted: Option<&[u32]>,
-        rows: Option<&[usize]>,
-    ) -> Result<()> {
-        let sparse = rows.filter(|r| r.len() * SPARSE_DIVISOR <= seg.chunks[chunk].rows as usize);
         for (i, col) in seg.chunks[chunk].columns.iter().enumerate() {
             if wanted.is_some_and(|w| !w.contains(&col.field)) {
                 continue;
@@ -813,10 +800,7 @@ impl ChunkData {
             } else if let std::collections::hash_map::Entry::Vacant(slot) =
                 self.columns.entry(col.field)
             {
-                slot.insert(match sparse {
-                    Some(rows) => seg.column_rows(chunk, i, rows)?,
-                    None => seg.column(chunk, i)?,
-                });
+                slot.insert(seg.column(chunk, i)?);
             }
         }
         Ok(())
@@ -932,8 +916,26 @@ pub(crate) struct SegmentScan {
     /// Projection: field names to emit and their segment field indexes
     /// (the overflow field's included); `None` emits every field.
     proj: Option<(Arc<HashSet<String>>, Vec<u32>)>,
+    /// The chunk being emitted, if any rows of it are left.
+    cursor: Option<ChunkCursor>,
+    /// Records this scan may still emit (the query's limit), if bounded.
+    left: Option<usize>,
     ready: std::vec::IntoIter<Record>,
     failed: bool,
+}
+
+/// The matching rows of one chunk, materialized batch by batch.
+struct ChunkCursor {
+    chunk: usize,
+    ts: Vec<i64>,
+    /// Matching rows in emitting order (descending for `desc` scans).
+    rows: Vec<usize>,
+    pos: usize,
+    /// Columns decoded whole: the filter's, and the overflow column.
+    whole: ChunkData,
+    /// The other emitted columns: chunk column index and decompressed block,
+    /// decoded for each batch's rows only.
+    lazy: Vec<(usize, Arc<Vec<u8>>)>,
 }
 
 impl SegmentScan {
@@ -978,9 +980,18 @@ impl SegmentScan {
             rows,
             chunks,
             proj: None,
+            cursor: None,
+            left: None,
             ready: Vec::new().into_iter(),
             failed: false,
         }))
+    }
+
+    /// Emits at most `n` records (a query's limit: no source of a merge
+    /// contributes more), so a chunk builds only the records that can be
+    /// returned.
+    pub(crate) fn limit(&mut self, n: usize) {
+        self.left = Some(n);
     }
 
     /// Emits only the fields named in `names` (see [`Query::fields`]).
@@ -1000,7 +1011,10 @@ impl SegmentScan {
         Some(if self.desc { c.ts_max } else { c.ts_min })
     }
 
-    fn load_chunk(&mut self, c: usize) -> Result<Vec<Record>> {
+    /// Finds the matching rows of chunk `c`; `None` when there are none.
+    /// Emitted columns the filter did not need are decompressed but not
+    /// decoded yet.
+    fn open_chunk(&self, c: usize) -> Result<Option<ChunkCursor>> {
         let seg = &self.seg;
         let ts = seg.timestamps(c)?;
         let mut data = ChunkData::new();
@@ -1023,33 +1037,93 @@ impl SegmentScan {
             }
         };
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        // Late materialization: decode the remaining columns only now, and
-        // only for the emitted rows when they are few.
+        let mut rows = rows;
+        if self.desc {
+            rows.reverse();
+        }
+        // Late materialization: the emitted columns the filter did not
+        // decode are decompressed now and decoded per batch.
         let wanted = self.proj.as_ref().map(|(_, ids)| ids.as_slice());
-        data.load_rows(seg, c, wanted, Some(&rows))?;
-        let all = data;
-        let chunk = &seg.chunks[c];
-        let mut columns = Vec::with_capacity(chunk.columns.len());
-        for meta in &chunk.columns {
+        let mut lazy = Vec::new();
+        for (i, meta) in seg.chunks[c].columns.iter().enumerate() {
+            if wanted.is_some_and(|w| !w.contains(&meta.field))
+                || data.columns.contains_key(&meta.field)
+            {
+                continue;
+            }
+            if seg.fields[meta.field as usize].0 == OVERFLOW_FIELD {
+                data.load(seg, c, Some(&[meta.field]))?;
+            } else {
+                lazy.push((i, seg.column_block(c, i)?));
+            }
+        }
+        Ok(Some(ChunkCursor {
+            chunk: c,
+            ts,
+            rows,
+            pos: 0,
+            whole: data,
+            lazy,
+        }))
+    }
+
+    /// Materializes the cursor's next batch of rows, in emitting order.
+    fn next_batch(&self, cur: &mut ChunkCursor) -> Result<Vec<Record>> {
+        let seg = &self.seg;
+        let c = cur.chunk;
+        let chunk_rows = seg.chunks[c].rows as usize;
+        // Without a limit the rest of the chunk is one batch; with one, no
+        // more rows than this scan may still emit.
+        let want = self.left.map_or(usize::MAX, |l| l.max(1));
+        let end = cur.rows.len().min(cur.pos.saturating_add(want));
+        let batch = &cur.rows[cur.pos..end];
+        // A large batch decodes whole columns: sparse walks only pay off
+        // for few rows.
+        let whole = batch.len() * SPARSE_DIVISOR > chunk_rows;
+        let mut decoded: HashMap<usize, Column> = HashMap::new();
+        if whole {
+            // Decoded whole once; later batches of this chunk reuse them.
+            for (i, raw) in std::mem::take(&mut cur.lazy) {
+                let field = seg.chunks[c].columns[i].field;
+                cur.whole
+                    .columns
+                    .insert(field, seg.decode_whole(c, i, &raw)?);
+            }
+        } else if !cur.lazy.is_empty() {
+            let mut selected = batch.to_vec();
+            selected.sort_unstable();
+            for (i, raw) in &cur.lazy {
+                decoded.insert(*i, seg.decode_rows(c, *i, raw, &selected)?);
+            }
+        }
+        let wanted = self.proj.as_ref().map(|(_, ids)| ids.as_slice());
+        let mut columns = Vec::with_capacity(seg.chunks[c].columns.len());
+        for (i, meta) in seg.chunks[c].columns.iter().enumerate() {
             if wanted.is_some_and(|w| !w.contains(&meta.field)) {
                 continue;
             }
-            if let Some(col) = all.columns.get(&meta.field) {
-                let name = &seg.fields[meta.field as usize].0;
-                columns.push((name, col, seg.field_dict(meta.field)?));
-            }
+            let col = match decoded.get(&i) {
+                Some(col) => col,
+                None => match cur.whole.columns.get(&meta.field) {
+                    Some(col) => col,
+                    None => continue,
+                },
+            };
+            let name = &seg.fields[meta.field as usize].0;
+            columns.push((name, col, seg.field_dict(meta.field)?));
         }
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
+        let overflow = cur.whole.overflow.as_ref();
+        let mut out = Vec::with_capacity(batch.len());
+        for &r in batch {
             let width = columns
                 .iter()
                 .map(|(_, col, _)| col.range(r).len())
                 .sum::<usize>()
-                + all.overflow.as_ref().map_or(0, |o| o[r].len());
+                + overflow.map_or(0, |o| o[r].len());
             let mut rec = Record {
-                ts: ts[r],
+                ts: cur.ts[r],
                 fields: Vec::with_capacity(width),
             };
             for (name, col, dict) in &columns {
@@ -1057,7 +1131,7 @@ impl SegmentScan {
                     rec.fields.push(((*name).clone(), col.value(i, *dict)));
                 }
             }
-            if let Some(over) = &all.overflow {
+            if let Some(over) = overflow {
                 match &self.proj {
                     Some((names, _)) => rec
                         .fields
@@ -1067,10 +1141,27 @@ impl SegmentScan {
             }
             out.push(rec);
         }
-        if self.desc {
-            out.reverse();
-        }
+        cur.pos = end;
         Ok(out)
+    }
+
+    /// The next batch of records, opening chunks as needed; `None` at the
+    /// end.
+    fn fill(&mut self) -> Option<Result<Vec<Record>>> {
+        loop {
+            if let Some(mut cur) = self.cursor.take() {
+                let out = self.next_batch(&mut cur);
+                if cur.pos < cur.rows.len() {
+                    self.cursor = Some(cur);
+                }
+                return Some(out);
+            }
+            let c = self.chunks.pop()?;
+            match self.open_chunk(c) {
+                Ok(cur) => self.cursor = cur,
+                Err(e) => return Some(Err(e)),
+            }
+        }
     }
 }
 
@@ -1082,11 +1173,16 @@ impl Iterator for SegmentScan {
             return None;
         }
         loop {
+            if self.left == Some(0) {
+                return None;
+            }
             if let Some(r) = self.ready.next() {
+                if let Some(l) = &mut self.left {
+                    *l -= 1;
+                }
                 return Some(Ok(r));
             }
-            let c = self.chunks.pop()?;
-            match self.load_chunk(c) {
+            match self.fill()? {
                 Ok(rows) => self.ready = rows.into_iter(),
                 Err(e) => {
                     self.failed = true;
@@ -1107,6 +1203,7 @@ struct LazyScan {
     fields: Option<Arc<HashSet<String>>>,
     time: TimeRange,
     desc: bool,
+    limit: Option<usize>,
     scan: Option<SegmentScan>,
 }
 
@@ -1130,8 +1227,13 @@ impl Iterator for LazyScan {
         if let Some(seg) = self.seg.take() {
             match SegmentScan::new(seg, &self.filter, self.time, self.desc) {
                 Ok(mut scan) => {
-                    if let (Some(s), Some(names)) = (scan.as_mut(), &self.fields) {
-                        s.project(Arc::clone(names));
+                    if let Some(s) = scan.as_mut() {
+                        if let Some(names) = &self.fields {
+                            s.project(Arc::clone(names));
+                        }
+                        if let Some(n) = self.limit {
+                            s.limit(n);
+                        }
                     }
                     self.scan = scan;
                 }
@@ -1299,6 +1401,7 @@ pub(crate) fn execute(
                 fields: fields.clone(),
                 time: query.time,
                 desc,
+                limit: query.limit,
                 scan: None,
             }),
         ));
@@ -1684,6 +1787,26 @@ pub(crate) mod tests {
                 let ids: Vec<u64> = got.iter().map(rid).collect();
                 assert_eq!(ids, flipped, "query {i}: desc is not asc reversed");
             }
+
+            // A limit returns exactly the first records of the full answer
+            // (records are built in batches; stopping early must not skip
+            // or reorder any).
+            let k = *rng.pick(&[0usize, 1, 63, 64, 65, 100, 321]);
+            let limited: Vec<Record> = execute(
+                &segments,
+                &buffer,
+                &Query {
+                    limit: Some(k),
+                    ..query.clone()
+                },
+            )
+            .map(Result::unwrap)
+            .collect();
+            assert_eq!(
+                limited,
+                got.iter().take(k).cloned().collect::<Vec<_>>(),
+                "query {i}: limit {k}"
+            );
 
             // A projection returns the same records, in the same order, with
             // only the named fields (possibly none).

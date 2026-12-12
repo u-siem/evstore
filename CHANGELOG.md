@@ -38,6 +38,12 @@ with no prefix (`0.1.0`).
 
 ### Changed
 
+- Searches with a `limit` build only the records the limit can return: a
+  chunk builds at most the records its scan may still emit, instead of a
+  record for every matching row of the chunk. On tmpfs, on a 525k-event
+  sandbox run, a page of 100 events takes 0.36 ms instead of 0.84, and a
+  page of one kind 0.37–0.47 ms instead of 0.9. Searches without a limit
+  and full scans are unchanged.
 - Searches decode only the emitted rows of a chunk's late-materialized
   columns when they are at most a quarter of the chunk: other values are
   skipped without being copied or validated, and nothing after the last

@@ -1128,15 +1128,46 @@ impl Segment {
 
     /// Decodes column `col` of chunk `c` for the `selected` rows only (see
     /// [`decode_column_rows`]).
+    #[cfg(test)]
     pub(crate) fn column_rows(&self, c: usize, col: usize, selected: &[usize]) -> Result<Column> {
+        let raw = self.column_block(c, col)?;
+        self.decode_rows(c, col, &raw, selected)
+    }
+
+    /// The decompressed block of column `col` of chunk `c` (through the
+    /// store's block cache).
+    pub(crate) fn column_block(&self, c: usize, col: usize) -> Result<Arc<Vec<u8>>> {
+        self.cached_block(&self.chunks[c].columns[col].block)
+    }
+
+    /// Decodes `raw`, the block of column `col` of chunk `c`, whole.
+    pub(crate) fn decode_whole(&self, c: usize, col: usize, raw: &[u8]) -> Result<Column> {
         let chunk = &self.chunks[c];
         let meta = &chunk.columns[col];
         let ty = self.fields[meta.field as usize].1;
         let dict_len = self.storage[meta.field as usize]
             .dict
             .map(|d| d.len as usize);
-        let raw = self.cached_block(&meta.block)?;
-        decode_column_rows(&raw, chunk.rows, ty, dict_len, selected)
+        decode_column(raw, chunk.rows, ty, dict_len)
+            .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
+    }
+
+    /// Decodes the `selected` rows of `raw`, the block of column `col` of
+    /// chunk `c` (see [`decode_column_rows`]).
+    pub(crate) fn decode_rows(
+        &self,
+        c: usize,
+        col: usize,
+        raw: &[u8],
+        selected: &[usize],
+    ) -> Result<Column> {
+        let chunk = &self.chunks[c];
+        let meta = &chunk.columns[col];
+        let ty = self.fields[meta.field as usize].1;
+        let dict_len = self.storage[meta.field as usize]
+            .dict
+            .map(|d| d.len as usize);
+        decode_column_rows(raw, chunk.rows, ty, dict_len, selected)
             .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
     }
 

@@ -376,11 +376,16 @@ Numbers, times and IPs have zone maps only, no inverted index.
 
 **Late materialization.** Only the columns the filter reads are decoded
 first. The rest of the row is decoded only for matches, and with
-`Query::fields` only the named columns are. When a chunk emits at most a
-quarter of its rows (a point read, a page of a rare term), those columns
-are decoded for the emitted rows only: other values are skipped, not
-copied or validated, and nothing past the last emitted row is read. Each
-column block is still decompressed whole. The in-memory buffer is always
+`Query::fields` only the named columns are. Records are built only for
+rows that can be returned: with a `limit`, no chunk builds more records
+than the limit leaves, so a page of 100 that starts in the middle of a
+chunk builds 100, not the rest of the chunk. When those rows are at most a
+quarter of the chunk (a point read, a page, a rare term), their columns
+are decoded for them only: other values are skipped, not copied or
+validated, and nothing past the last of them is read. Each column block is
+still decompressed whole. **Set `limit` when you only want the first N
+records**: stopping the iterator early is correct too, but without a limit
+each chunk it reaches is built whole. The in-memory buffer is always
 filtered record by record.
 
 Measured numbers for each query shape are in

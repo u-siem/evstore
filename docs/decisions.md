@@ -67,6 +67,7 @@ The first implementation is a single-tenant store for a homelab-scale SIEM. Each
 | R6 (M3) | 5.2 µs/event ingest + flush, 12 µs/event background compaction; ~2 µs v1 target still open |
 | R6 (2026-12-12) | Segment build without changing output: provably-plain fields stop tracking distinct values, the distinct set of a high-cardinality field is pre-sized at 4,096 entries (rehashing dominated), and rows reuse the previous row's field layout. Hashers stay SipHash (`RandomState`): names and values are hostile input, so no fixed-seed fast hash. Measured on tmpfs: real sandbox run (525k events, ~312 B JSON each) 4.1 → 2.4 µs/event flush; synthetic SIEM bench 3.2 → 2.3 µs/event ingest + flush |
 | Sparse materialization (2026-12-12) | A chunk emitting ≤ 1/4 of its rows decodes its late-materialized columns for those rows only (values walked, not copied; nothing after the last emitted row). Filter columns stay whole for `eval`. Blocks are still decompressed whole: decompression (~45 % of a point read after this) needs smaller blocks, a format change |
+| Records per chunk | A segment scan builds records batch by batch from the chunk's kept blocks, and a query's `limit` caps each scan's batches (no merge source emits more than the limit). Without a limit a chunk is one batch, as before: growing batches (64, 256, …) made full scans 10–30 % slower (an extra walk of every count per chunk), so the limit is the signal |
 
 ## Sealed sandbox tenants (2026-12-12)
 
