@@ -354,6 +354,8 @@ struct ColBuilder {
     ty: ValueType,
     counts: Vec<u32>,
     data: ColData,
+    /// Plain strings, already length-prefixed (`data` stays empty then).
+    plain: Vec<u8>,
 }
 
 /// Writer-side state of one string field.
@@ -375,7 +377,10 @@ pub(crate) struct SegmentWriter {
     encodings: HashMap<String, StrEncoding>,
     fields: Vec<(String, ValueType)>,
     field_ids: HashMap<String, Vec<(ValueType, u32)>>,
-    strings: HashMap<u32, StrField>,
+    /// Per field id; `Some` for string fields.
+    strings: Vec<Option<StrField>>,
+    /// Field id of each position of the previous row (see `row_field`).
+    layout: Vec<u32>,
     pending: Vec<Record>,
     chunks: Vec<ChunkMeta>,
     rows: u64,
@@ -418,7 +423,8 @@ impl SegmentWriter {
             encodings,
             fields: Vec::new(),
             field_ids: HashMap::new(),
-            strings: HashMap::new(),
+            strings: Vec::new(),
+            layout: Vec::new(),
             pending: Vec::new(),
             chunks: Vec::new(),
             rows: 0,
@@ -498,8 +504,31 @@ impl SegmentWriter {
                 (Some(c), true) => vec![RoaringBitmap::new(); c.len()],
                 _ => Vec::new(),
             };
-            self.strings.insert(id, StrField { codes, postings });
+            let idx = id as usize;
+            if self.strings.len() <= idx {
+                self.strings.resize_with(idx + 1, || None);
+            }
+            self.strings[idx] = Some(StrField { codes, postings });
         }
+        Ok(id)
+    }
+
+    /// The field id of `(name, ty)`, the field at position `pos` of its row.
+    /// Rows usually share their field order, so the previous row's id at
+    /// the same position is checked first, by comparing names.
+    fn row_field(&mut self, pos: usize, name: &str, ty: ValueType) -> Result<u32> {
+        if let Some(&id) = self.layout.get(pos)
+            && let Some((n, t)) = self.fields.get(id as usize)
+            && *t == ty
+            && n == name
+        {
+            return Ok(id);
+        }
+        let id = self.local_field(name, ty)?;
+        if self.layout.len() <= pos {
+            self.layout.resize(pos + 1, u32::MAX);
+        }
+        self.layout[pos] = id;
         Ok(id)
     }
 
@@ -552,23 +581,24 @@ impl SegmentWriter {
         let mut builders: Vec<Option<ColBuilder>> = Vec::new();
         for (row, rec) in (0u32..).zip(rows) {
             let row_idx = row as usize;
-            for (name, value) in &rec.fields {
+            for (pos, (name, value)) in rec.fields.iter().enumerate() {
                 let ty = value.value_type();
-                let id = self.local_field(name, ty)?;
+                let id = self.row_field(pos, name, ty)?;
                 let idx = id as usize;
                 if builders.len() <= idx {
                     builders.resize_with(idx + 1, || None);
                 }
-                let plain = self.strings.get(&id).is_some_and(|s| s.codes.is_none());
+                let field = self.strings.get_mut(idx).and_then(Option::as_mut);
                 let b = builders[idx].get_or_insert_with(|| ColBuilder {
                     ty,
                     counts: vec![0; n],
-                    data: ColData::new(ty, plain),
+                    data: ColData::new(ty, field.as_ref().is_some_and(|f| f.codes.is_none())),
+                    plain: Vec::new(),
                 });
                 b.counts[row_idx] += 1;
                 match (&mut b.data, value) {
                     (ColData::Str(v), Value::Str(s)) => {
-                        let field = self.strings.get_mut(&id).expect("string field state");
+                        let field = field.expect("string field state");
                         let codes = field.codes.as_ref().expect("dictionary field");
                         let code = *codes.get(s.as_str()).ok_or_else(|| {
                             StoreError::InvalidArgument(format!(
@@ -580,7 +610,7 @@ impl SegmentWriter {
                         }
                         v.push(code);
                     }
-                    (ColData::Plain(v), Value::Str(s)) => v.push(s),
+                    (ColData::Plain(_), Value::Str(s)) => put_lp(&mut b.plain, s.as_bytes()),
                     (ColData::Int(v), Value::I64(x) | Value::Time(x)) => v.push(*x),
                     (ColData::U64(v), Value::U64(x)) => v.push(*x),
                     (ColData::F64(v), Value::F64(x)) => v.push(*x),
@@ -595,11 +625,15 @@ impl SegmentWriter {
         let mut columns = Vec::new();
         for (id, b) in builders.into_iter().enumerate() {
             let Some(b) = b else { continue };
-            let mut raw = Vec::with_capacity(n + b.data.len() * 4);
+            let mut raw = Vec::with_capacity(n + b.data.len() * 4 + b.plain.len());
             for c in &b.counts {
                 put_uvarint(&mut raw, u64::from(*c));
             }
-            encode_values(&mut raw, &b.data);
+            if matches!(b.data, ColData::Plain(_)) {
+                raw.extend_from_slice(&b.plain);
+            } else {
+                encode_values(&mut raw, &b.data);
+            }
             let block = self.write_block(&raw)?;
             columns.push(ColumnMeta {
                 field: u32::try_from(id).expect("field ids are u32"),
@@ -634,10 +668,9 @@ impl SegmentWriter {
         self.write_chunk()?;
         let with_postings = self.postings && self.rows >= POSTINGS_MIN_ROWS;
         let mut storage = vec![FieldStorage::default(); self.fields.len()];
-        let mut string_ids: Vec<u32> = self.strings.keys().copied().collect();
-        string_ids.sort_unstable();
-        for id in string_ids {
-            let field = self.strings.remove(&id).expect("string field");
+        let strings = std::mem::take(&mut self.strings);
+        for (id, field) in (0u32..).zip(strings) {
+            let Some(field) = field else { continue };
             let Some(codes) = field.codes else { continue };
             let mut dict: Vec<(String, u32)> = codes.into_iter().collect();
             dict.sort_unstable_by_key(|(_, c)| *c);
@@ -1268,26 +1301,100 @@ fn check_zone(zone: &ZoneMap, ty: ValueType, storage: &FieldStorage) -> DResult<
     }
 }
 
+/// Dense slots for field names. It remembers which slot each position of the
+/// previous record mapped to, so records with the same field order (the
+/// usual case) compare names instead of hashing them.
+struct NameSlots<'a> {
+    names: Vec<&'a str>,
+    index: HashMap<&'a str, usize>,
+    layout: Vec<usize>,
+}
+
+impl<'a> NameSlots<'a> {
+    fn new() -> Self {
+        NameSlots {
+            names: Vec::new(),
+            index: HashMap::new(),
+            layout: Vec::new(),
+        }
+    }
+
+    /// The slot of `name`, the field at position `pos` of its record.
+    fn slot(&mut self, pos: usize, name: &'a str) -> usize {
+        if let Some(&s) = self.layout.get(pos)
+            && s != usize::MAX
+            && self.names[s] == name
+        {
+            return s;
+        }
+        let next = self.names.len();
+        let s = *self.index.entry(name).or_insert(next);
+        if s == next {
+            self.names.push(name);
+        }
+        if self.layout.len() <= pos {
+            self.layout.resize(pos + 1, usize::MAX);
+        }
+        self.layout[pos] = s;
+        s
+    }
+}
+
 /// Chooses each string field's encoding from the rows that will be written.
+///
+/// The choice is [`choose_plain`] over the field's distinct and total
+/// values. Totals are counted first, so a field stops being tracked as soon
+/// as it is provably plain: the distinct set (whose hashing dominates for
+/// wide unique strings such as raw lines) is dropped then.
 pub(crate) fn encodings_for(rows: &[&Record]) -> HashMap<String, StrEncoding> {
-    let mut seen: HashMap<&str, (HashSet<&str>, usize)> = HashMap::new();
+    const RESERVE_AT: usize = 4096;
+    let mut slots = NameSlots::new();
+    let mut values: Vec<usize> = Vec::new();
     for r in rows {
-        for (name, v) in &r.fields {
-            if let Value::Str(s) = v {
-                let e = seen.entry(name).or_default();
-                e.0.insert(s);
-                e.1 += 1;
+        for (pos, (name, v)) in r.fields.iter().enumerate() {
+            if matches!(v, Value::Str(_)) {
+                let s = slots.slot(pos, name);
+                if s == values.len() {
+                    values.push(0);
+                }
+                values[s] += 1;
             }
         }
     }
-    seen.into_iter()
-        .map(|(name, (distinct, values))| {
-            let enc = if choose_plain(distinct.len(), values) {
-                StrEncoding::Plain
-            } else {
-                StrEncoding::Dict(distinct.into_iter().map(str::to_owned).collect())
+    // `None` once the field is provably plain.
+    let mut distinct: Vec<Option<HashSet<&str>>> = vec![Some(HashSet::new()); values.len()];
+    for r in rows {
+        for (pos, (name, v)) in r.fields.iter().enumerate() {
+            if let Value::Str(s) = v {
+                let slot = slots.slot(pos, name);
+                if let Some(set) = &mut distinct[slot]
+                    && set.insert(s)
+                {
+                    if choose_plain(set.len(), values[slot]) {
+                        // More distinct values can only keep it plain.
+                        distinct[slot] = None;
+                    } else if set.len() == RESERVE_AT {
+                        // A high-cardinality field: room for every value it
+                        // can hold before turning plain, so the set never
+                        // rehashes again (rehashing dominated this pass).
+                        set.reserve((values[slot] / 2 + 1).saturating_sub(RESERVE_AT));
+                    }
+                }
+            }
+        }
+    }
+    slots
+        .names
+        .iter()
+        .zip(distinct.into_iter().zip(values))
+        .map(|(name, (set, values))| {
+            let enc = match set {
+                Some(set) if !choose_plain(set.len(), values) => {
+                    StrEncoding::Dict(set.into_iter().map(str::to_owned).collect())
+                }
+                _ => StrEncoding::Plain,
             };
-            (name.to_owned(), enc)
+            ((*name).to_owned(), enc)
         })
         .collect()
 }
@@ -1564,6 +1671,82 @@ mod tests {
         assert!(!choose_plain(10, 10), "tiny fields keep a dictionary");
         assert!(choose_plain(600, 1000));
         assert!(!choose_plain(400, 1000));
+    }
+
+    /// The reference choice: every distinct value of every field, no early
+    /// cut (the algorithm before the cut was added).
+    fn naive_encodings(rows: &[&Record]) -> HashMap<String, StrEncoding> {
+        let mut seen: HashMap<&str, (HashSet<&str>, usize)> = HashMap::new();
+        for r in rows {
+            for (name, v) in &r.fields {
+                if let Value::Str(s) = v {
+                    let e = seen.entry(name).or_default();
+                    e.0.insert(s);
+                    e.1 += 1;
+                }
+            }
+        }
+        seen.into_iter()
+            .map(|(name, (distinct, values))| {
+                let enc = if choose_plain(distinct.len(), values) {
+                    StrEncoding::Plain
+                } else {
+                    StrEncoding::Dict(distinct.into_iter().map(str::to_owned).collect())
+                };
+                (name.to_owned(), enc)
+            })
+            .collect()
+    }
+
+    fn sorted(mut m: HashMap<String, StrEncoding>) -> Vec<(String, StrEncoding)> {
+        for e in m.values_mut() {
+            if let StrEncoding::Dict(d) = e {
+                d.sort();
+            }
+        }
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    #[test]
+    fn encoding_choice_matches_the_full_count() {
+        let mut rng = crate::test_util::Rng::new(7);
+        for case in 0..40u64 {
+            let n = [10usize, 40, 200, 9000][case as usize % 4];
+            // Cardinalities around the plain threshold (half the values),
+            // and one past the reserve point for the larger cases.
+            let card = [3u64, 16, 17, n as u64 / 2, n as u64 / 2 + 1, n as u64, 5000];
+            let rows: Vec<Record> = (0..n)
+                .map(|i| {
+                    let mut r = Record::new(i as i64);
+                    // Field order varies between rows, sometimes.
+                    let mut fields: Vec<usize> = (0..card.len()).collect();
+                    if rng.chance(20) {
+                        fields.reverse();
+                    }
+                    for f in fields {
+                        if rng.chance(10) {
+                            continue; // absent
+                        }
+                        let v = rng.below(card[f]);
+                        r.push(format!("f{f}"), Value::Str(format!("v{v}")));
+                        if rng.chance(5) {
+                            // Multi-valued, and the same name with another type.
+                            r.push(format!("f{f}"), Value::Str(format!("w{v}")));
+                            r.push(format!("f{f}"), Value::I64(v as i64));
+                        }
+                    }
+                    r
+                })
+                .collect();
+            let refs: Vec<&Record> = rows.iter().collect();
+            assert_eq!(
+                sorted(encodings_for(&refs)),
+                sorted(naive_encodings(&refs)),
+                "case {case}"
+            );
+        }
     }
 
     /// A one-chunk segment with a dictionary string field.

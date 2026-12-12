@@ -18,6 +18,17 @@ with no prefix (`0.1.0`).
 
 ### Changed
 
+- Faster segment builds (flushes and compactions), with byte-identical
+  output. The dictionary-or-plain choice stops tracking a field's distinct
+  values once it is provably plain, and pre-sizes the set of a
+  high-cardinality field. Rows that share the previous row's field order
+  skip the field lookups. String field state is indexed by field id, and
+  plain strings are encoded straight into their block. A flush skips the
+  per-row registry check while the registry is not full, and `append`
+  skips registering rows whose field layout matches the previous row's.
+  Measured on tmpfs: a 525k-event sandbox run builds in 1.6–1.8 s instead
+  of 2.3–2.7 s, and the 420k-record query benchmark store in 0.95–1.0 s
+  instead of 1.3–1.4 s. Queries are unchanged.
 - Faster string matching in scans: ASCII values are lowercased into a
   reused buffer instead of a new allocation per value, globs match on UTF-8
   bytes without allocating, and the common `*lit*`, `lit*`, `*lit` and

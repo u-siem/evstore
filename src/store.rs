@@ -452,7 +452,10 @@ impl Store {
         // (to pack those fields into the overflow field).
         let mut registry = self.manifest.registry.clone();
         let mut packed: Vec<(usize, Record)> = Vec::new();
-        for (i, r) in self.buffer.iter().enumerate() {
+        // `append` registered every buffered field, and the registry only
+        // grows: if it is not full, all of them fit and none is copied.
+        let check = registry.is_full();
+        for (i, r) in self.buffer.iter().enumerate().filter(|_| check) {
             let fits = r
                 .fields
                 .iter()
@@ -748,11 +751,25 @@ fn bump(n: u64, what: &str) -> Result<u64> {
 
 /// Registers the fields of `records` (the registry then also describes
 /// buffered data; it is persisted with the next manifest commit).
+///
+/// A record whose field names and types match the previous record's, in
+/// order (the usual case), registers nothing new and is skipped.
 fn register_fields(registry: &mut FieldRegistry, records: &[Record]) {
+    let mut prev: Option<&Record> = None;
     for r in records {
-        for (name, value) in &r.fields {
-            registry.resolve(name, value.value_type());
+        let same = prev.is_some_and(|p| {
+            p.fields.len() == r.fields.len()
+                && p.fields
+                    .iter()
+                    .zip(&r.fields)
+                    .all(|((n1, v1), (n2, v2))| v1.value_type() == v2.value_type() && n1 == n2)
+        });
+        if !same {
+            for (name, value) in &r.fields {
+                registry.resolve(name, value.value_type());
+            }
         }
+        prev = Some(r);
     }
 }
 

@@ -65,6 +65,7 @@ The first implementation is a single-tenant store for a homelab-scale SIEM. Each
 | Registry at append | Fields are registered when appended (not at flush), so the registry describes buffered rows too; re-registered on WAL replay |
 | Pushdown from usiem-query | `EventSource::aggregate` (default: decline). `EvstoreSource` pushes a leading `stats` only when the answer is provably the executor's: exact filter translation, plain-name scalar group fields, integer-only sums and averages, single-typed non-float min/max, no `dc`/`values`, registry not full. Otherwise the executor streams |
 | R6 (M3) | 5.2 µs/event ingest + flush, 12 µs/event background compaction; ~2 µs v1 target still open |
+| R6 (2026-12-12) | Segment build without changing output: provably-plain fields stop tracking distinct values, the distinct set of a high-cardinality field is pre-sized at 4,096 entries (rehashing dominated), and rows reuse the previous row's field layout. Hashers stay SipHash (`RandomState`): names and values are hostile input, so no fixed-seed fast hash. Measured on tmpfs: real sandbox run (525k events, ~312 B JSON each) 4.1 → 2.4 µs/event flush; synthetic SIEM bench 3.2 → 2.3 µs/event ingest + flush |
 
 ## Sealed sandbox tenants (2026-12-12)
 
