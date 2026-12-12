@@ -51,11 +51,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
 use roaring::RoaringBitmap;
 
+use crate::cache::BlockCache;
 use crate::codec::{
     DResult, DecodeError, Reader, crc32, get_tagged, put_ivarint, put_len, put_lp, put_tagged,
     put_uvarint,
@@ -906,6 +907,8 @@ pub(crate) struct Segment {
     pub chunks: Vec<ChunkMeta>,
     dicts: Vec<OnceLock<Dict>>,
     postings: Vec<OnceLock<Vec<RoaringBitmap>>>,
+    /// The store's block cache and this segment's id in it.
+    cache: Option<(Arc<BlockCache>, u64)>,
 }
 
 impl std::fmt::Debug for Segment {
@@ -991,7 +994,15 @@ impl Segment {
             chunks: parsed.chunks,
             dicts: (0..parsed.slots).map(|_| OnceLock::new()).collect(),
             postings: (0..nfields).map(|_| OnceLock::new()).collect(),
+            cache: None,
         })
+    }
+
+    /// Caches this segment's decompressed timestamp and column blocks in
+    /// `cache`, as segment `id` of its store.
+    pub(crate) fn with_cache(mut self, cache: Arc<BlockCache>, id: u64) -> Segment {
+        self.cache = Some((cache, id));
+        self
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -1039,6 +1050,20 @@ impl Segment {
         Ok(raw)
     }
 
+    /// A timestamp or column block, through the store's block cache.
+    fn cached_block(&self, b: &BlockRef) -> Result<Arc<Vec<u8>>> {
+        let Some((cache, id)) = &self.cache else {
+            return Ok(Arc::new(self.block(b)?));
+        };
+        let key = (*id, b.off);
+        if let Some(raw) = cache.get(key) {
+            return Ok(raw);
+        }
+        let raw = Arc::new(self.block(b)?);
+        cache.insert(key, &raw);
+        Ok(raw)
+    }
+
     /// The dictionary of string field `field`, decoded on first use; `None`
     /// for plain and non-string fields.
     pub(crate) fn field_dict(&self, field: u32) -> Result<Option<&Dict>> {
@@ -1083,7 +1108,7 @@ impl Segment {
     /// Decodes the timestamps of chunk `c`.
     pub(crate) fn timestamps(&self, c: usize) -> Result<Vec<i64>> {
         let chunk = &self.chunks[c];
-        let raw = self.block(&chunk.ts_block)?;
+        let raw = self.cached_block(&chunk.ts_block)?;
         decode_timestamps(&raw, chunk.rows)
             .map_err(|e| StoreError::corrupt(&self.path, chunk.ts_block.off, e.0))
     }
@@ -1096,7 +1121,7 @@ impl Segment {
         let dict_len = self.storage[meta.field as usize]
             .dict
             .map(|d| d.len as usize);
-        let raw = self.block(&meta.block)?;
+        let raw = self.cached_block(&meta.block)?;
         decode_column(&raw, chunk.rows, ty, dict_len)
             .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
     }
@@ -1110,7 +1135,7 @@ impl Segment {
         let dict_len = self.storage[meta.field as usize]
             .dict
             .map(|d| d.len as usize);
-        let raw = self.block(&meta.block)?;
+        let raw = self.cached_block(&meta.block)?;
         decode_column_rows(&raw, chunk.rows, ty, dict_len, selected)
             .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
     }

@@ -9,6 +9,17 @@ with no prefix (`0.1.0`).
 
 ### Added
 
+- Opt-in cache of decompressed segment blocks: `CacheBudget::new(bytes)`
+  passed as `Options::block_cache` (default `None`, no cache). Each
+  `Store` or `ReadOnlyStore` keeps its own least-recently-used blocks,
+  charged to the shared budget; a dropped store gives its bytes back, and
+  compaction neither fills the cache nor leaves stale entries. Measured on
+  tmpfs (525k-event sandbox run, 256 MiB budget): a repeated point read
+  takes 0.13 ms instead of 0.25, and pages of a rare kind 0.9–2.8 ms
+  instead of 2.0–7.3. The first read of a chunk is slower, about 0.40 ms
+  instead of 0.26, because kept blocks are not reused as scratch memory.
+  **Breaking** for struct literals: `Options` has a new public field, so
+  write `..Options::default()`.
 - `SealedWriter`: writes a new store in one go, without a WAL, for data
   with another source of truth (a sandbox run, a bulk import). Records are
   buffered and written as a segment at each `flush_bytes`; `finish` commits

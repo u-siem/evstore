@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::cache::{BlockCache, CacheBudget};
 use crate::codec::put_field;
 use crate::directory::{Manifest, SegmentEntry, parse_manifest_name};
 use crate::error::{Result, StoreError};
@@ -41,6 +42,9 @@ pub struct Options {
     pub compaction_fanout: usize,
     /// What `maintain` drops.
     pub retention: RetentionPolicy,
+    /// Cache decompressed blocks of this store's segments, charged to this
+    /// shared budget (`None`, the default: no cache). See [`CacheBudget`].
+    pub block_cache: Option<Arc<CacheBudget>>,
 }
 
 impl Default for Options {
@@ -55,6 +59,7 @@ impl Default for Options {
             compact_zstd_level: 9,
             compaction_fanout: 8,
             retention: RetentionPolicy::default(),
+            block_cache: None,
         }
     }
 }
@@ -125,6 +130,8 @@ pub struct Store {
     dir: PathBuf,
     opts: Options,
     _lock: File,
+    /// Decompressed blocks of this store's segments, when caching.
+    cache: Option<Arc<BlockCache>>,
     manifest: Manifest,
     max_generation: u64,
     segments: Vec<Arc<Segment>>,
@@ -209,7 +216,8 @@ impl Store {
             };
         max_generation = max_generation.max(manifest.generation);
 
-        let segments = open_segments(&dir, &manifest)?;
+        let cache = opts.block_cache.clone().map(BlockCache::new);
+        let segments = open_segments(&dir, &manifest, cache.as_ref())?;
 
         let wal_path = dir.join(crate::wal::wal_file_name(manifest.wal_generation));
         let (wal, replay) = if wal_path.exists() {
@@ -240,6 +248,7 @@ impl Store {
             dir,
             opts,
             _lock: lock,
+            cache,
             manifest,
             max_generation,
             segments,
@@ -480,7 +489,7 @@ impl Store {
         crate::failpoint("flush-after-commit", || {});
         self.manifest = next;
         self.app_meta_dirty = false;
-        let segment = Segment::open(&seg_path)?;
+        let segment = open_segment(&seg_path, self.cache.as_ref(), id)?;
         self.segments.push(Arc::new(segment));
         let old_wal = std::mem::replace(&mut self.wal, new_wal);
         let old_path = old_wal.path().to_owned();
@@ -509,14 +518,16 @@ impl Store {
 
     /// Merges segments `ids` (one day, one level) into a new segment.
     fn compact(&mut self, ids: &[u64]) -> Result<()> {
+        // Inputs are read through uncached mappings: a merge reads every
+        // block once and would only push the queries' blocks out.
         let inputs: Vec<(SegmentEntry, Arc<Segment>)> = self
             .manifest
             .segments
             .iter()
             .zip(&self.segments)
             .filter(|(e, _)| ids.contains(&e.id))
-            .map(|(e, s)| (*e, Arc::clone(s)))
-            .collect();
+            .map(|(e, s)| Ok((*e, Arc::new(Segment::open(s.path())?))))
+            .collect::<Result<_>>()?;
         let encodings = merged_encodings(&inputs)?;
         let id = self.manifest.next_segment;
         let path = self.dir.join(segment_file_name(id));
@@ -574,7 +585,8 @@ impl Store {
         }
         self.manifest = next;
         self.app_meta_dirty = false;
-        let seg = Arc::new(Segment::open(&path)?);
+        let seg = Arc::new(open_segment(&path, self.cache.as_ref(), id)?);
+        drop(inputs);
         self.detach_segments(ids);
         self.segments.push(seg);
         Ok(())
@@ -590,7 +602,10 @@ impl Store {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(parse_segment_name);
-            if id.is_some_and(|id| ids.contains(&id)) {
+            if let Some(id) = id.filter(|id| ids.contains(id)) {
+                if let Some(c) = &self.cache {
+                    c.forget_segment(id);
+                }
                 let path = seg.path().to_owned();
                 drop(seg);
                 self.delete_or_defer(path);
@@ -709,12 +724,25 @@ pub(crate) fn write_buffered_segment(
     write_segment(path, &rows, opts.zstd_level, opts.chunk_rows)
 }
 
+/// Maps segment `id` at `path`, caching its blocks in `cache` if any.
+fn open_segment(path: &Path, cache: Option<&Arc<BlockCache>>, id: u64) -> Result<Segment> {
+    let seg = Segment::open(path)?;
+    Ok(match cache {
+        Some(c) => seg.with_cache(Arc::clone(c), id),
+        None => seg,
+    })
+}
+
 /// Maps the manifest's segments, checking each against its entry.
-pub(crate) fn open_segments(dir: &Path, manifest: &Manifest) -> Result<Vec<Arc<Segment>>> {
+pub(crate) fn open_segments(
+    dir: &Path,
+    manifest: &Manifest,
+    cache: Option<&Arc<BlockCache>>,
+) -> Result<Vec<Arc<Segment>>> {
     let mut segments = Vec::with_capacity(manifest.segments.len());
     for entry in &manifest.segments {
         let path = dir.join(segment_file_name(entry.id));
-        let seg = Segment::open(&path)?;
+        let seg = open_segment(&path, cache, entry.id)?;
         // The manifest's copy of the summary must describe this file;
         // counts and sizes are summed from it.
         if seg.rows != entry.rows || seg.file_len() != entry.bytes {

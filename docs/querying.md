@@ -48,8 +48,17 @@ let store = Store::open("data/events", Options::default())?;
   recovery (reported by `store.recovery()`), and deletes orphan segment and
   WAL files. Double-check the path before opening: a typo creates an empty
   store.
-- **`Options`** mostly tune ingest. The only one that affects queries is
-  `chunk_rows` (default 4096), which sets how fine-grained chunk pruning is.
+- **`Options`** mostly tune ingest. Two affect queries: `chunk_rows`
+  (default 4096), which sets how fine-grained chunk pruning is, and
+  `block_cache`.
+- **Block cache.** `block_cache: Some(CacheBudget::new(bytes))` keeps
+  decompressed timestamp and column blocks in memory, least recently used
+  out first. Share one budget among all the stores of a process: each store
+  holds its own entries, the total stays under the budget, and a dropped
+  store frees its share. It pays off when the same chunks are read again
+  (paging back and forth, reopening an event, rare terms across pages);
+  the first read of a chunk costs somewhat more than without it. Off by
+  default.
 - **Concurrency in one process.** `search` and `aggregate` take `&self`;
   `append`, `flush` and `maintain` take `&mut self`. Wrap the store in a
   `RwLock` to run searches in parallel with ingest.

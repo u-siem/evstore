@@ -111,6 +111,7 @@
 )]
 
 pub mod aggregate;
+mod cache;
 pub mod catalog;
 mod codec;
 pub mod directory;
@@ -135,6 +136,7 @@ pub mod wal;
 pub(crate) mod test_util;
 
 pub use aggregate::{AggQuery, AggRow, GroupBy, Metric, MetricValue};
+pub use cache::CacheBudget;
 pub use error::{Result, StoreError};
 pub use model::{Record, Value, ValueType};
 pub use query::{ANY_FIELD, FieldOp, Filter, Order, Query, RecordFilter, RecordIter, TimeRange};

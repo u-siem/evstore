@@ -49,8 +49,9 @@ impl std::fmt::Debug for ReadOnlyStore {
 }
 
 impl ReadOnlyStore {
-    /// Opens the store in `dir` for reading. Only `opts.max_fields` is used
-    /// (it bounds the field registry read from the manifest).
+    /// Opens the store in `dir` for reading. Only `opts.max_fields` (it
+    /// bounds the field registry read from the manifest) and
+    /// `opts.block_cache` are used.
     ///
     /// # Errors
     ///
@@ -77,7 +78,8 @@ impl ReadOnlyStore {
             ));
         };
         let mut manifest = loaded.manifest;
-        let segments = open_segments(&dir, &manifest)?;
+        let cache = opts.block_cache.clone().map(crate::cache::BlockCache::new);
+        let segments = open_segments(&dir, &manifest, cache.as_ref())?;
         let (records, wal_bytes) = crate::wal::read_only_replay(&dir, manifest.wal_generation)?;
         for r in &records {
             for (name, value) in &r.fields {
