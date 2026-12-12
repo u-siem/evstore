@@ -65,3 +65,11 @@ The first implementation is a single-tenant store for a homelab-scale SIEM. Each
 | Registry at append | Fields are registered when appended (not at flush), so the registry describes buffered rows too; re-registered on WAL replay |
 | Pushdown from usiem-query | `EventSource::aggregate` (default: decline). `EvstoreSource` pushes a leading `stats` only when the answer is provably the executor's: exact filter translation, plain-name scalar group fields, integer-only sums and averages, single-typed non-float min/max, no `dc`/`values`, registry not full. Otherwise the executor streams |
 | R6 (M3) | 5.2 µs/event ingest + flush, 12 µs/event background compaction; ~2 µs v1 target still open |
+
+## Sealed sandbox tenants (2026-12-12)
+
+Driven by terrario-server, which keeps one store per sandbox run: written once in time order, then only read.
+
+| Decision | Choice |
+|---|---|
+| Read-only open | `ReadOnlyStore`: a shared lock on `LOCK` (a `Store` keeps the exclusive one, so readers and the writer exclude each other and mapped files are never deleted under a reader); writes nothing; WAL records replayed into memory without truncation; a directory without a manifest is `NotFound`. A snapshot, never refreshed |

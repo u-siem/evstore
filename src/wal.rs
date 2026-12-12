@@ -134,33 +134,7 @@ impl Wal {
         let mut data = Vec::new();
         file.read_to_end(&mut data)
             .map_err(|e| StoreError::io(&path, e))?;
-        if data.len() < HEADER_LEN || &data[..4] != MAGIC {
-            return Err(StoreError::corrupt(&path, 0, "bad WAL header"));
-        }
-        let version = u16::from_le_bytes([data[4], data[5]]);
-        let flags = u16::from_le_bytes([data[6], data[7]]);
-        let file_gen = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
-        if version != VERSION {
-            return Err(StoreError::corrupt(
-                &path,
-                4,
-                format!("unsupported WAL version {version}"),
-            ));
-        }
-        if flags != 0 {
-            return Err(StoreError::corrupt(
-                &path,
-                6,
-                format!("unsupported WAL flags {flags:#x}"),
-            ));
-        }
-        if file_gen != generation {
-            return Err(StoreError::corrupt(
-                &path,
-                8,
-                "WAL generation does not match its name",
-            ));
-        }
+        check_header(&path, &data, generation)?;
 
         let (records, pos) = replay_frames(&data);
         let mut replay = Replay {
@@ -260,6 +234,53 @@ impl Wal {
     pub(crate) fn has_unsynced(&self) -> bool {
         self.unsynced
     }
+}
+
+/// Validates a WAL file's header against the generation in its name.
+fn check_header(path: &Path, data: &[u8], generation: u64) -> Result<()> {
+    if data.len() < HEADER_LEN || &data[..4] != MAGIC {
+        return Err(StoreError::corrupt(path, 0, "bad WAL header"));
+    }
+    let version = u16::from_le_bytes([data[4], data[5]]);
+    let flags = u16::from_le_bytes([data[6], data[7]]);
+    let file_gen = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
+    if version != VERSION {
+        return Err(StoreError::corrupt(
+            path,
+            4,
+            format!("unsupported WAL version {version}"),
+        ));
+    }
+    if flags != 0 {
+        return Err(StoreError::corrupt(
+            path,
+            6,
+            format!("unsupported WAL flags {flags:#x}"),
+        ));
+    }
+    if file_gen != generation {
+        return Err(StoreError::corrupt(
+            path,
+            8,
+            "WAL generation does not match its name",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the WAL of `generation` without writing to it: the records of its
+/// valid frames (a torn tail is ignored, not truncated) and the bytes those
+/// frames take. A missing WAL holds nothing.
+pub(crate) fn read_only_replay(dir: &Path, generation: u64) -> Result<(Vec<Record>, u64)> {
+    let path = dir.join(wal_file_name(generation));
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) => return Err(StoreError::io(&path, e)),
+    };
+    check_header(&path, &data, generation)?;
+    let (records, pos) = replay_frames(&data);
+    Ok((records, (pos - HEADER_LEN) as u64))
 }
 
 /// Decodes the frames of a whole WAL file (header included, not checked):

@@ -7,6 +7,15 @@ with no prefix (`0.1.0`).
 
 ## [Unreleased]
 
+### Added
+
+- `ReadOnlyStore`: opens a store directory for reading with a shared lock,
+  so several readers (in one process or several) can hold it at once. It
+  writes nothing: no directory, lock file or WAL is created, a torn WAL
+  tail is not truncated and orphans are not removed. Unflushed WAL records
+  are read into memory. `Store::open` is refused while readers hold the
+  directory, and readers while a `Store` does.
+
 ### Changed
 
 - Faster string matching in scans: ASCII values are lowercased into a

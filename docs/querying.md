@@ -33,8 +33,17 @@ let store = Store::open("data/events", Options::default())?;
 
 - **Exclusive lock.** `Store::open` takes an exclusive OS lock on
   `<dir>/LOCK`. While another process has the store open, `open` fails
-  with `StoreError::Locked`. There is **no read-only mode**, so to query a
-  store that a running application owns, go through that application.
+  with `StoreError::Locked`.
+- **Read-only opens.** `ReadOnlyStore::open(dir, &opts)` takes a *shared*
+  lock instead, so any number of readers, in one process or several, can
+  open the same directory. It writes nothing (no directory, lock file or
+  WAL is created, nothing is truncated or deleted) and answers `NotFound`
+  for a missing store or one without a manifest (an unfinished build).
+  Records still in the WAL are read into memory. While readers hold a
+  store, `Store::open` fails with `Locked`, and the other way round, so
+  the files a reader maps are never compacted or deleted under it. A
+  `ReadOnlyStore` is a snapshot: `search`, `aggregate`, `len`, `stats`,
+  `fields` and `app_meta` behave as on a `Store`.
 - **`open` writes.** It creates the directory if it is missing, runs crash
   recovery (reported by `store.recovery()`), and deletes orphan segment and
   WAL files. Double-check the path before opening: a typo creates an empty

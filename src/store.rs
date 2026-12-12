@@ -165,7 +165,8 @@ impl Store {
     ///
     /// [`StoreError::InvalidArgument`] for zero `chunk_rows` or
     /// `flush_bytes`, [`StoreError::Locked`] when another owner holds the
-    /// directory, [`StoreError::Corrupt`] when no manifest validates or a
+    /// directory (another `Store`, or any
+    /// [`ReadOnlyStore`](crate::ReadOnlyStore)), [`StoreError::Corrupt`] when no manifest validates or a
     /// live segment or the WAL header fails validation, and
     /// [`StoreError::Io`] for file system errors.
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Store> {
@@ -208,21 +209,7 @@ impl Store {
             };
         max_generation = max_generation.max(manifest.generation);
 
-        let mut segments = Vec::with_capacity(manifest.segments.len());
-        for entry in &manifest.segments {
-            let path = dir.join(segment_file_name(entry.id));
-            let seg = Segment::open(&path)?;
-            // The manifest's copy of the summary must describe this file;
-            // counts and sizes are summed from it.
-            if seg.rows != entry.rows || seg.file_len() != entry.bytes {
-                return Err(StoreError::corrupt(
-                    &path,
-                    0,
-                    "segment does not match its manifest entry",
-                ));
-            }
-            segments.push(Arc::new(seg));
-        }
+        let segments = open_segments(&dir, &manifest)?;
 
         let wal_path = dir.join(crate::wal::wal_file_name(manifest.wal_generation));
         let (wal, replay) = if wal_path.exists() {
@@ -368,28 +355,7 @@ impl Store {
 
     /// Summary statistics.
     pub fn stats(&self) -> Stats {
-        let segment_rows = self.manifest.segments.iter().map(|s| s.rows).sum();
-        let mut range: Option<(i64, i64)> = None;
-        let mut widen = |lo: i64, hi: i64| {
-            range = Some(match range {
-                None => (lo, hi),
-                Some((a, b)) => (a.min(lo), b.max(hi)),
-            });
-        };
-        for s in &self.manifest.segments {
-            widen(s.ts_min, s.ts_max);
-        }
-        for r in &self.buffer {
-            widen(r.ts, r.ts);
-        }
-        Stats {
-            segment_rows,
-            buffered_rows: self.buffer.len() as u64,
-            segments: self.manifest.segments.len(),
-            segment_bytes: self.manifest.segments.iter().map(|s| s.bytes).sum(),
-            wal_bytes: self.wal.data_len(),
-            time_range: range,
-        }
+        stats_of(&self.manifest, &self.buffer, self.wal.data_len())
     }
 
     /// Application metadata stored with the manifest.
@@ -726,6 +692,52 @@ fn merged_encodings(
             (name, enc)
         })
         .collect())
+}
+
+/// Maps the manifest's segments, checking each against its entry.
+pub(crate) fn open_segments(dir: &Path, manifest: &Manifest) -> Result<Vec<Arc<Segment>>> {
+    let mut segments = Vec::with_capacity(manifest.segments.len());
+    for entry in &manifest.segments {
+        let path = dir.join(segment_file_name(entry.id));
+        let seg = Segment::open(&path)?;
+        // The manifest's copy of the summary must describe this file;
+        // counts and sizes are summed from it.
+        if seg.rows != entry.rows || seg.file_len() != entry.bytes {
+            return Err(StoreError::corrupt(
+                &path,
+                0,
+                "segment does not match its manifest entry",
+            ));
+        }
+        segments.push(Arc::new(seg));
+    }
+    Ok(segments)
+}
+
+/// Summary statistics of a manifest plus buffered records.
+pub(crate) fn stats_of(manifest: &Manifest, buffer: &[Arc<Record>], wal_bytes: u64) -> Stats {
+    let segment_rows = manifest.segments.iter().map(|s| s.rows).sum();
+    let mut range: Option<(i64, i64)> = None;
+    let mut widen = |lo: i64, hi: i64| {
+        range = Some(match range {
+            None => (lo, hi),
+            Some((a, b)) => (a.min(lo), b.max(hi)),
+        });
+    };
+    for s in &manifest.segments {
+        widen(s.ts_min, s.ts_max);
+    }
+    for r in buffer {
+        widen(r.ts, r.ts);
+    }
+    Stats {
+        segment_rows,
+        buffered_rows: buffer.len() as u64,
+        segments: manifest.segments.len(),
+        segment_bytes: manifest.segments.iter().map(|s| s.bytes).sum(),
+        wal_bytes,
+        time_range: range,
+    }
 }
 
 /// `n + 1`, or an error once a counter read from disk is exhausted.
