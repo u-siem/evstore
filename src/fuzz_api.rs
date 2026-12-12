@@ -13,8 +13,8 @@ use crate::directory::Manifest;
 use crate::model::ValueType;
 use crate::query::{ANY_FIELD, FieldOp, Filter, Query};
 use crate::segment::{
-    Segment, SegmentBytes, decode_column, decode_column_rows, decode_dict, decode_timestamps,
-    parse_footer,
+    ColFormat, Segment, SegmentBytes, decode_column, decode_column_rows, decode_dict,
+    decode_timestamps, parse_footer,
 };
 use crate::{AggQuery, GroupBy, Metric, Value};
 
@@ -38,10 +38,9 @@ pub fn manifest(body: &[u8]) -> bool {
     Manifest::decode(&data, 2000).is_ok()
 }
 
-/// Parses a segment footer (format version 1 or 2, by the low bit of
-/// `version`).
+/// Parses a segment footer (format version 1, 2 or 3, picked by `version`).
 pub fn segment_footer(footer: &[u8], version: u8) -> bool {
-    parse_footer(footer, if version & 1 == 0 { 2 } else { 1 }).is_ok()
+    parse_footer(footer, u16::from(version % 3) + 1).is_ok()
 }
 
 /// Decodes one decompressed segment block. The first byte picks the
@@ -57,14 +56,18 @@ pub fn segment_block(data: &[u8]) -> bool {
         1 => decode_timestamps(raw, rows).is_ok(),
         2 => {
             let ty = ValueType::from_tag(kind / 4 % 8 + 1).unwrap_or(ValueType::Str);
-            let dict = (kind & 0x80 != 0).then_some(usize::from(*a));
-            let full = decode_column(raw, rows, ty, dict);
+            let fmt = ColFormat {
+                ty,
+                dict_len: (kind & 0x80 != 0).then_some(usize::from(*a)),
+                delta: kind & 0x20 != 0,
+            };
+            let full = decode_column(raw, rows, fmt);
             // A sparse decode of some rows must agree with the full decode
             // on those rows whenever the full decode succeeds.
             let selected: Vec<usize> = (0..rows as usize)
                 .filter(|r| (r * 31 + usize::from(*b)) % 3 == 0)
                 .collect();
-            let sparse = decode_column_rows(raw, rows, ty, dict, &selected);
+            let sparse = decode_column_rows(raw, rows, fmt, &selected);
             if let Ok(full) = &full {
                 let sparse = sparse.expect("sparse decode fails where the full one succeeds");
                 for &r in &selected {

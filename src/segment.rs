@@ -14,7 +14,7 @@
 //!   parts. Pre-trained per-schema and domain dictionaries come after v1
 //!   (the format keeps dictionary references from day one).
 //!
-//! # MVP implementation (format v2)
+//! # MVP implementation (format v3)
 //!
 //! `seg-<id:016x>.evs`, little-endian, one columnar group (no schema
 //! groups, no packed group):
@@ -25,8 +25,9 @@
 //!          field present in the chunk; then per string field its
 //!          dictionary and, for large segments, its postings
 //! footer   rows, ts range, field table (name, type, string encoding,
-//!          dictionary and postings refs), chunk directory (rows, ts
-//!          range, block refs, zone maps)
+//!          dictionary and postings refs; v3: rows per part, zstd
+//!          dictionary ref), chunk directory (rows, ts range, block refs,
+//!          v3: value encoding and part refs, zone maps)
 //! tail     u64 footer offset, u32 footer len, u32 footer crc32, "EVSG"
 //! ```
 //!
@@ -34,6 +35,9 @@
 //! - Every block carries its compressed length, raw length and CRC32.
 //! - Timestamps are delta-coded. A field column is a per-row value count
 //!   (0 = absent; more than 1 = multi-valued) followed by the values.
+//! - v3: an integer column may be **delta-coded** (each value the zigzag
+//!   varint of its difference to the previous one), chosen per chunk when
+//!   the deltas are smaller raw and compressed.
 //! - Each string field has its own encoding. **Dictionary**: codes into the
 //!   field's dictionary, sorted by lowercase then original form, so
 //!   case-insensitive predicates are evaluated once per distinct value.
@@ -44,8 +48,9 @@
 //!   per code, used to skip chunks.
 //! - Zone maps per chunk and field: min/max dictionary code for dictionary
 //!   strings, min/max value for numbers, times, IPs and booleans.
-//! - Files are read through `memmap2`. Format v1 (one dictionary shared by
-//!   all string fields) is still readable; compaction rewrites it as v2.
+//! - Files are read through `memmap2`. Formats v1 (one dictionary shared
+//!   by all string fields) and v2 (no delta coding, no parts) are still
+//!   readable; compaction rewrites them as v3.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -65,7 +70,7 @@ use crate::error::{Result, StoreError};
 use crate::model::{Record, Value, ValueType, cmp_ci};
 
 const MAGIC: &[u8; 4] = b"EVSG";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const HEADER_LEN: usize = 8;
 const TAIL_LEN: usize = 20;
 /// Largest possible zstd expansion: a 128 KiB RLE block in 4 bytes.
@@ -160,10 +165,27 @@ impl ZoneMap {
 pub(crate) struct ColumnMeta {
     /// Index into the segment's field table.
     pub field: u32,
+    /// The column block: per-row value counts, then the values (or, when
+    /// `parts` is not empty, the counts only).
     pub block: BlockRef,
+    /// Integer values are delta-coded (format v3).
+    pub delta: bool,
+    /// The values in parts of the field's `part_rows` rows each, compressed
+    /// with its dictionary (format v3, wide plain strings).
+    pub parts: Vec<BlockRef>,
     /// Rows with at least one value.
     pub present: u32,
     pub zone: ZoneMap,
+}
+
+/// How to decode a column block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColFormat {
+    pub ty: ValueType,
+    /// `Some` for dictionary strings: the dictionary size.
+    pub dict_len: Option<usize>,
+    /// Integer values are delta-coded.
+    pub delta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +215,10 @@ pub(crate) struct FieldStorage {
     pub dict: Option<DictRef>,
     /// Postings block, for dictionary fields of large segments.
     pub postings: Option<BlockRef>,
+    /// Rows per value part of split columns (format v3; 0 = never split).
+    pub part_rows: u32,
+    /// The zstd dictionary the field's parts are compressed with.
+    pub zdict: Option<BlockRef>,
 }
 
 /// Decoded values of a column, by type.
@@ -542,19 +568,27 @@ impl SegmentWriter {
         Ok(id)
     }
 
+    fn compress(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        zstd::bulk::compress(raw, self.level).map_err(|e| StoreError::io(&self.path, e))
+    }
+
     fn write_block(&mut self, raw: &[u8]) -> Result<BlockRef> {
-        let compressed =
-            zstd::bulk::compress(raw, self.level).map_err(|e| StoreError::io(&self.path, e))?;
+        let compressed = self.compress(raw)?;
+        self.write_compressed(raw.len(), &compressed)
+    }
+
+    /// Writes `compressed`, the zstd frame of `raw_len` raw bytes.
+    fn write_compressed(&mut self, raw_len: usize, compressed: &[u8]) -> Result<BlockRef> {
         let block = BlockRef {
             off: self.pos,
             len: u32::try_from(compressed.len())
                 .map_err(|_| StoreError::InvalidArgument("block too large".into()))?,
-            raw_len: u32::try_from(raw.len())
+            raw_len: u32::try_from(raw_len)
                 .map_err(|_| StoreError::InvalidArgument("block too large".into()))?,
-            crc: crc32(&compressed),
+            crc: crc32(compressed),
         };
         self.out
-            .write_all(&compressed)
+            .write_all(compressed)
             .map_err(|e| StoreError::io(&self.path, e))?;
         self.pos += compressed.len() as u64;
         Ok(block)
@@ -639,15 +673,35 @@ impl SegmentWriter {
             for c in &b.counts {
                 put_uvarint(&mut raw, u64::from(*c));
             }
-            if matches!(b.data, ColData::Plain(_)) {
+            let mut delta = false;
+            let block = if matches!(b.data, ColData::Plain(_)) {
                 raw.extend_from_slice(&b.plain);
+                self.write_block(&raw)?
             } else {
+                let counts_len = raw.len();
                 encode_values(&mut raw, &b.data);
-            }
-            let block = self.write_block(&raw)?;
+                let mut best = (raw.len(), self.compress(&raw)?);
+                // Integers are delta-coded when the deltas are smaller raw
+                // (sequences, clustered ids) *and* compress smaller: for a
+                // few repeated values the plain form compresses better.
+                if let Some(d) = encode_deltas(&b.data)
+                    && d.len() < raw.len() - counts_len
+                {
+                    raw.truncate(counts_len);
+                    raw.extend_from_slice(&d);
+                    let compressed = self.compress(&raw)?;
+                    if compressed.len() < best.1.len() {
+                        best = (raw.len(), compressed);
+                        delta = true;
+                    }
+                }
+                self.write_compressed(best.0, &best.1)?
+            };
             columns.push(ColumnMeta {
                 field: u32::try_from(id).expect("field ids are u32"),
                 block,
+                delta,
+                parts: Vec::new(),
                 present: u32::try_from(b.counts.iter().filter(|c| **c > 0).count())
                     .expect("at most n32 rows"),
                 zone: zone_of(b.ty, &b.data),
@@ -702,6 +756,7 @@ impl SegmentWriter {
                     slot: id as usize,
                 }),
                 postings,
+                ..FieldStorage::default()
             };
         }
 
@@ -728,6 +783,14 @@ impl SegmentWriter {
                     }
                 }
             }
+            footer.extend_from_slice(&st.part_rows.to_le_bytes());
+            match &st.zdict {
+                None => footer.push(0),
+                Some(z) => {
+                    footer.push(1);
+                    z.encode(&mut footer);
+                }
+            }
         }
         put_len(&mut footer, self.chunks.len());
         for c in &self.chunks {
@@ -739,6 +802,11 @@ impl SegmentWriter {
             for col in &c.columns {
                 put_len(&mut footer, col.field as usize);
                 col.block.encode(&mut footer);
+                footer.push(u8::from(col.delta));
+                put_len(&mut footer, col.parts.len());
+                for p in &col.parts {
+                    p.encode(&mut footer);
+                }
                 footer.extend_from_slice(&col.present.to_le_bytes());
                 col.zone.encode(&mut footer);
             }
@@ -789,18 +857,59 @@ fn encode_values(out: &mut Vec<u8>, data: &ColData) {
     }
 }
 
-/// Decodes `n` values of type `ty`; `dict_len` is `Some` for dictionary
-/// strings.
-fn decode_values(
-    r: &mut Reader<'_>,
-    ty: ValueType,
-    n: usize,
-    dict_len: Option<usize>,
-) -> DResult<ColData> {
+/// Delta-codes integer values (each the zigzag varint of its difference to
+/// the previous value, the first to 0); `None` for other types.
+fn encode_deltas(data: &ColData) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match data {
+        ColData::Int(v) => {
+            let mut prev = 0i64;
+            for x in v {
+                put_ivarint(&mut out, x.wrapping_sub(prev));
+                prev = *x;
+            }
+        }
+        ColData::U64(v) => {
+            let mut prev = 0u64;
+            for x in v {
+                put_ivarint(&mut out, x.wrapping_sub(prev).cast_signed());
+                prev = *x;
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Decodes `n` values of format `fmt`.
+fn decode_values(r: &mut Reader<'_>, fmt: ColFormat, n: usize) -> DResult<ColData> {
     // Every value takes at least one byte, so `n` cannot exceed the input;
     // checking first keeps a corrupt count from driving the allocations.
     if n > r.remaining() {
         return Err(DecodeError("value count exceeds data"));
+    }
+    let ColFormat {
+        ty,
+        dict_len,
+        delta,
+    } = fmt;
+    if delta {
+        let mut prev = 0i64;
+        let mut next = || -> DResult<i64> {
+            prev = prev.wrapping_add(r.ivarint()?);
+            Ok(prev)
+        };
+        return Ok(match ty {
+            ValueType::I64 | ValueType::Time => {
+                ColData::Int((0..n).map(|_| next()).collect::<DResult<_>>()?)
+            }
+            ValueType::U64 => ColData::U64(
+                (0..n)
+                    .map(|_| next().map(i64::cast_unsigned))
+                    .collect::<DResult<_>>()?,
+            ),
+            _ => return Err(DecodeError("delta coding on a non-integer column")),
+        });
     }
     Ok(match ty {
         ValueType::Str => {
@@ -952,7 +1061,7 @@ impl Segment {
             return Err(corrupt(0, "bad segment header"));
         }
         let version = u16::from_le_bytes([map[4], map[5]]);
-        if version != 1 && version != VERSION {
+        if !(1..=VERSION).contains(&version) {
             return Err(corrupt(
                 4,
                 &format!("unsupported segment version {version}"),
@@ -1113,17 +1222,22 @@ impl Segment {
             .map_err(|e| StoreError::corrupt(&self.path, chunk.ts_block.off, e.0))
     }
 
+    /// How column `col` of chunk `c` is encoded.
+    fn col_format(&self, c: usize, col: usize) -> ColFormat {
+        let meta = &self.chunks[c].columns[col];
+        ColFormat {
+            ty: self.fields[meta.field as usize].1,
+            dict_len: self.storage[meta.field as usize]
+                .dict
+                .map(|d| d.len as usize),
+            delta: meta.delta,
+        }
+    }
+
     /// Decodes column `col` (index into the chunk's column list) of chunk `c`.
     pub(crate) fn column(&self, c: usize, col: usize) -> Result<Column> {
-        let chunk = &self.chunks[c];
-        let meta = &chunk.columns[col];
-        let ty = self.fields[meta.field as usize].1;
-        let dict_len = self.storage[meta.field as usize]
-            .dict
-            .map(|d| d.len as usize);
-        let raw = self.cached_block(&meta.block)?;
-        decode_column(&raw, chunk.rows, ty, dict_len)
-            .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
+        let raw = self.column_block(c, col)?;
+        self.decode_whole(c, col, &raw)
     }
 
     /// Decodes column `col` of chunk `c` for the `selected` rows only (see
@@ -1143,13 +1257,8 @@ impl Segment {
     /// Decodes `raw`, the block of column `col` of chunk `c`, whole.
     pub(crate) fn decode_whole(&self, c: usize, col: usize, raw: &[u8]) -> Result<Column> {
         let chunk = &self.chunks[c];
-        let meta = &chunk.columns[col];
-        let ty = self.fields[meta.field as usize].1;
-        let dict_len = self.storage[meta.field as usize]
-            .dict
-            .map(|d| d.len as usize);
-        decode_column(raw, chunk.rows, ty, dict_len)
-            .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
+        decode_column(raw, chunk.rows, self.col_format(c, col))
+            .map_err(|e| StoreError::corrupt(&self.path, chunk.columns[col].block.off, e.0))
     }
 
     /// Decodes the `selected` rows of `raw`, the block of column `col` of
@@ -1162,13 +1271,8 @@ impl Segment {
         selected: &[usize],
     ) -> Result<Column> {
         let chunk = &self.chunks[c];
-        let meta = &chunk.columns[col];
-        let ty = self.fields[meta.field as usize].1;
-        let dict_len = self.storage[meta.field as usize]
-            .dict
-            .map(|d| d.len as usize);
-        decode_column_rows(raw, chunk.rows, ty, dict_len, selected)
-            .map_err(|e| StoreError::corrupt(&self.path, meta.block.off, e.0))
+        decode_column_rows(raw, chunk.rows, self.col_format(c, col), selected)
+            .map_err(|e| StoreError::corrupt(&self.path, chunk.columns[col].block.off, e.0))
     }
 
     /// Indexes into `fields` whose name is `name`.
@@ -1221,14 +1325,9 @@ pub(crate) fn decode_timestamps(raw: &[u8], rows: u32) -> DResult<Vec<i64>> {
     Ok(out)
 }
 
-/// Decodes a column block (decompressed) of a chunk of `rows` rows;
-/// `dict_len` is `Some` for dictionary strings.
-pub(crate) fn decode_column(
-    raw: &[u8],
-    rows: u32,
-    ty: ValueType,
-    dict_len: Option<usize>,
-) -> DResult<Column> {
+/// Decodes a column block (decompressed) of a chunk of `rows` rows.
+pub(crate) fn decode_column(raw: &[u8], rows: u32, fmt: ColFormat) -> DResult<Column> {
+    let ty = fmt.ty;
     let mut r = Reader::new(raw);
     // One count byte at least per row: bound the allocation.
     if rows as usize > r.remaining() {
@@ -1242,7 +1341,7 @@ pub(crate) fn decode_column(
         total = total.checked_add(n).ok_or(DecodeError("count overflow"))?;
         offsets.push(total);
     }
-    let data = decode_values(&mut r, ty, total as usize, dict_len)?;
+    let data = decode_values(&mut r, fmt, total as usize)?;
     if !r.is_empty() {
         return Err(DecodeError("trailing bytes in column"));
     }
@@ -1263,10 +1362,14 @@ pub(crate) fn decode_column(
 pub(crate) fn decode_column_rows(
     raw: &[u8],
     rows: u32,
-    ty: ValueType,
-    dict_len: Option<usize>,
+    fmt: ColFormat,
     selected: &[usize],
 ) -> DResult<Column> {
+    let ColFormat {
+        ty,
+        dict_len,
+        delta,
+    } = fmt;
     let mut r = Reader::new(raw);
     let n_rows = rows as usize;
     // One count byte at least per row: bound the allocation.
@@ -1302,6 +1405,20 @@ pub(crate) fn decode_column_rows(
     keep.truncate(end);
     let cap = kept as usize;
     let data = match ty {
+        // Delta-coded values are walked with a running sum.
+        ValueType::I64 | ValueType::Time | ValueType::U64 if delta => {
+            let mut prev = 0i64;
+            let v = walk(&mut r, &counts, &keep, cap, |r, k| {
+                prev = prev.wrapping_add(r.ivarint()?);
+                Ok(k.then_some(prev))
+            })?;
+            if ty == ValueType::U64 {
+                ColData::U64(v.into_iter().map(i64::cast_unsigned).collect())
+            } else {
+                ColData::Int(v)
+            }
+        }
+        _ if delta => return Err(DecodeError("delta coding on a non-integer column")),
         ValueType::Str => {
             if let Some(len) = dict_len {
                 ColData::Str(walk(&mut r, &counts, &keep, cap, |r, k| {
@@ -1419,7 +1536,7 @@ pub(crate) fn parse_footer(footer: &[u8], version: u16) -> DResult<Footer> {
                     len,
                     slot: 0,
                 }),
-                postings: None,
+                ..FieldStorage::default()
             },
             None => match r.u8()? {
                 0 => FieldStorage::default(),
@@ -1441,11 +1558,27 @@ pub(crate) fn parse_footer(footer: &[u8], version: u16) -> DResult<Footer> {
                             slot: i,
                         }),
                         postings,
+                        ..FieldStorage::default()
                     }
                 }
                 _ => return Err(DecodeError("unknown string encoding")),
             },
         };
+        let mut st = st;
+        if version >= 3 {
+            st.part_rows = r.u32()?;
+            st.zdict = match r.u8()? {
+                0 => None,
+                1 => Some(BlockRef::decode(&mut r)?),
+                _ => return Err(DecodeError("bad zstd dictionary flag")),
+            };
+            // Only plain strings are split into parts.
+            if (st.part_rows > 0 || st.zdict.is_some())
+                && (ty != ValueType::Str || st.dict.is_some())
+            {
+                return Err(DecodeError("parts on a field that is not plain strings"));
+            }
+        }
         fields.push((name, ty));
         storage.push(st);
     }
@@ -1475,12 +1608,36 @@ pub(crate) fn parse_footer(footer: &[u8], version: u16) -> DResult<Footer> {
                 return Err(DecodeError("column field index out of range"));
             }
             let block = BlockRef::decode(&mut r)?;
+            let (ty, st) = (fields[field as usize].1, &storage[field as usize]);
+            let (mut delta, mut parts) = (false, Vec::new());
+            if version >= 3 {
+                delta = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError("unknown column encoding")),
+                };
+                if delta && !matches!(ty, ValueType::I64 | ValueType::Time | ValueType::U64) {
+                    return Err(DecodeError("delta coding on a non-integer column"));
+                }
+                let n = r.len(20)?;
+                if n > 0 {
+                    // One part per `part_rows` rows of the chunk.
+                    if st.part_rows == 0 || n != rows.div_ceil(st.part_rows) as usize {
+                        return Err(DecodeError("part count does not match the chunk"));
+                    }
+                    parts = (0..n)
+                        .map(|_| BlockRef::decode(&mut r))
+                        .collect::<DResult<_>>()?;
+                }
+            }
             let present = r.u32()?;
             let zone = ZoneMap::decode(&mut r)?;
-            check_zone(&zone, fields[field as usize].1, &storage[field as usize])?;
+            check_zone(&zone, ty, st)?;
             columns.push(ColumnMeta {
                 field,
                 block,
+                delta,
+                parts,
                 present,
                 zone,
             });
@@ -2177,6 +2334,8 @@ mod tests {
             panic!("dictionary column has a code zone map");
         };
         let mut old = block_bytes(&col.block);
+        // Format v3: not delta-coded, no parts.
+        old.extend_from_slice(&[0, 0]);
         old.extend_from_slice(&col.present.to_le_bytes());
         let mut new = old.clone();
         ZoneMap::Codes(lo, hi).encode(&mut old);
@@ -2193,9 +2352,45 @@ mod tests {
     #[test]
     fn value_count_is_bounded_by_the_input() {
         // Before: `Vec::with_capacity(u32::MAX)` of dictionary codes.
+        let codes = |n| ColFormat {
+            ty: ValueType::Str,
+            dict_len: Some(n),
+            delta: false,
+        };
         let r = &mut Reader::new(&[0, 0, 0]);
-        assert!(decode_values(r, ValueType::Str, u32::MAX as usize, Some(10)).is_err());
+        assert!(decode_values(r, codes(10), u32::MAX as usize).is_err());
         let r = &mut Reader::new(&[1, 2]);
-        assert!(decode_values(r, ValueType::Str, 2, Some(2)).is_err());
+        assert!(decode_values(r, codes(2), 2).is_err());
+        // Delta coding is refused on non-integer columns.
+        let r = &mut Reader::new(&[0, 0]);
+        let fmt = ColFormat {
+            ty: ValueType::F64,
+            dict_len: None,
+            delta: true,
+        };
+        assert!(decode_values(r, fmt, 1).is_err());
+    }
+
+    #[test]
+    fn deltas_round_trip_at_the_extremes() {
+        for data in [
+            ColData::Int(vec![i64::MIN, i64::MAX, 0, -1, 1, i64::MIN]),
+            ColData::U64(vec![u64::MAX, 0, u64::MAX, 1, 2, 3]),
+        ] {
+            let raw = encode_deltas(&data).unwrap();
+            let ty = if matches!(data, ColData::Int(_)) {
+                ValueType::I64
+            } else {
+                ValueType::U64
+            };
+            let fmt = ColFormat {
+                ty,
+                dict_len: None,
+                delta: true,
+            };
+            let got = decode_values(&mut Reader::new(&raw), fmt, 6).unwrap();
+            assert_eq!(got, data);
+        }
+        assert!(encode_deltas(&ColData::F64(vec![1.0])).is_none());
     }
 }

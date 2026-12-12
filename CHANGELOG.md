@@ -44,6 +44,13 @@ with no prefix (`0.1.0`).
 
 ### Changed
 
+- **Segment format v3.** Integer columns are delta-coded per chunk when
+  that compresses smaller (sequence numbers, timestamps stored as fields,
+  near-monotonic ids). A 525k-event sandbox run takes 17.4 bytes per event
+  instead of 19.9 (−12.4 %); the synthetic query-bench store is unchanged,
+  and builds are as fast. Formats v1 and v2 stay readable, and a golden v2
+  file is tested; compaction rewrites older segments as v3. Older versions
+  of this crate cannot read v3 segments.
 - Searches with a `limit` build only the records the limit can return: a
   chunk builds at most the records its scan may still emit, instead of a
   record for every matching row of the chunk. On tmpfs, on a 525k-event
