@@ -2,3 +2,5 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
 allow-panic-in-tests = true
+# Clippy 1.97's doc_markdown flags "SQLite" otherwise; ".." keeps the defaults.
+doc-valid-idents = ["SQLite", ".."]
