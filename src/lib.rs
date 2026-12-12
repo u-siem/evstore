@@ -20,6 +20,10 @@
 //!   open recovers from torn WAL tails, torn manifests and interrupted
 //!   flushes or compactions ([`Recovery`]).
 //! - **Retention and compaction** by ingest day ([`RetentionPolicy`]).
+//! - **Sealed stores and readers.** [`SealedWriter`] writes a store once,
+//!   without a WAL, for data with another source of truth;
+//!   [`ReadOnlyStore`] opens any store for reading under a shared lock, so
+//!   several readers and processes can hold it at once.
 //!
 //! **Status: MVP + M3.** One store directory holds one tenant. The
 //! multi-tenant design (catalog, tiering, integrity, replication, the
@@ -121,6 +125,7 @@ mod read_only;
 pub mod registry;
 pub mod replication;
 pub mod retention;
+mod sealed;
 pub mod segment;
 mod store;
 pub mod tiering;
@@ -136,6 +141,7 @@ pub use query::{ANY_FIELD, FieldOp, Filter, Order, Query, RecordFilter, RecordIt
 pub use read_only::ReadOnlyStore;
 pub use registry::{FieldId, FieldInfo, FieldRegistry, IndexMode, OVERFLOW_FIELD};
 pub use retention::RetentionPolicy;
+pub use sealed::SealedWriter;
 pub use store::{Ack, MaintainReport, Options, Recovery, Stats, Store, now_ns};
 pub use wal::SyncPolicy;
 

@@ -9,7 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use usiem_evstore::{Options, Query, Record, Store, SyncPolicy, Value};
+use usiem_evstore::{
+    Options, Query, ReadOnlyStore, Record, SealedWriter, Store, StoreError, SyncPolicy, Value,
+};
 
 const POINTS: [&str; 5] = [
     "wal-append-mid",
@@ -57,6 +59,77 @@ fn crash_child() {
         let _ = store.flush();
     }
     panic!("failpoint {point} did not fire");
+}
+
+const SEALED_POINTS: [&str; 3] = [
+    "segment-write-mid",
+    "sealed-before-commit",
+    "manifest-write-mid",
+];
+
+/// Child side of `sealed_crash_never_opens_partial`.
+#[test]
+fn sealed_crash_child() {
+    let (Ok(dir), Ok(point)) = (
+        std::env::var("SEALED_CRASH_DIR"),
+        std::env::var("SEALED_CRASH_POINT"),
+    ) else {
+        return;
+    };
+    let mut w = SealedWriter::create(
+        &dir,
+        Options {
+            flush_bytes: 1 << 10,
+            ..opts()
+        },
+    )
+    .unwrap();
+    // Several segments written before the failpoint is armed.
+    w.push((0..100).map(rec).collect()).unwrap();
+    // SAFETY: as in `crash_child`.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("EVSTORE_CRASH_AT", &point);
+    }
+    w.push((100..200).map(rec).collect()).unwrap();
+    let _ = w.finish();
+    panic!("failpoint {point} did not fire");
+}
+
+/// A sealed store that crashed before its manifest was complete never opens
+/// with part of its data: readers get `NotFound` (or `Corrupt` for a torn
+/// manifest), and a writable open starts an empty store.
+#[test]
+fn sealed_crash_never_opens_partial() {
+    for point in SEALED_POINTS {
+        let dir = temp_dir(&format!("sealed-{point}"));
+        let store = dir.join("s");
+        let status = Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "sealed_crash_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SEALED_CRASH_DIR", &store)
+            .env("SEALED_CRASH_POINT", point)
+            .env_remove("EVSTORE_CRASH_AT")
+            .status()
+            .expect("spawn crash child");
+        assert!(!status.success(), "child for {point} exited cleanly");
+        match ReadOnlyStore::open(&store, &opts()) {
+            Err(StoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && point != "manifest-write-mid" => {}
+            Err(StoreError::Corrupt { .. }) if point == "manifest-write-mid" => {}
+            other => panic!("{point}: {other:?}"),
+        }
+        if point != "manifest-write-mid" {
+            let s = Store::open(&store, opts()).unwrap();
+            assert!(s.is_empty(), "{point}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn temp_dir(tag: &str) -> PathBuf {

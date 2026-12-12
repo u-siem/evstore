@@ -141,6 +141,12 @@ impl ReadOnlyStore {
     pub fn app_meta(&self) -> &[u8] {
         &self.manifest.app_meta
     }
+
+    /// The manifest's segment entries, oldest first.
+    #[cfg(test)]
+    pub(crate) fn segment_entries(&self) -> &[crate::directory::SegmentEntry] {
+        &self.manifest.segments
+    }
 }
 
 #[cfg(test)]

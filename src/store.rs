@@ -448,33 +448,12 @@ impl Store {
             }
             return Ok(());
         }
-        // Register fields; only records with fields past the cap are copied
-        // (to pack those fields into the overflow field).
         let mut registry = self.manifest.registry.clone();
-        let mut packed: Vec<(usize, Record)> = Vec::new();
-        // `append` registered every buffered field, and the registry only
-        // grows: if it is not full, all of them fit and none is copied.
-        let check = registry.is_full();
-        for (i, r) in self.buffer.iter().enumerate().filter(|_| check) {
-            let fits = r
-                .fields
-                .iter()
-                .all(|(n, v)| registry.resolve(n, v.value_type()).is_some());
-            if !fits {
-                let mut copy = Record::clone(r);
-                Self::pack_overflow(&mut registry, &mut copy);
-                packed.push((i, copy));
-            }
-        }
-        let mut rows: Vec<&Record> = self.buffer.iter().map(|r| &**r).collect();
-        for (i, r) in &packed {
-            rows[*i] = r;
-        }
+        let rows: Vec<&Record> = self.buffer.iter().map(|r| &**r).collect();
         let id = self.manifest.next_segment;
         let seg_path = self.dir.join(segment_file_name(id));
-        let summary = write_segment(&seg_path, &rows, self.opts.zstd_level, self.opts.chunk_rows)?;
+        let summary = write_buffered_segment(&seg_path, &mut registry, &rows, &self.opts)?;
         drop(rows);
-        drop(packed);
         crate::failpoint("flush-before-commit", || {});
 
         let new_wal = Wal::create(&self.dir, bump(self.wal.generation(), "WAL generation")?)?;
@@ -697,6 +676,39 @@ fn merged_encodings(
         .collect())
 }
 
+/// Writes buffered `rows` (registered at append or push) as segment `path`.
+///
+/// Only records with fields past the registry's cap are copied, to pack
+/// those fields into the overflow field. The registry only grows and every
+/// buffered field was registered, so while it is not full nothing is
+/// checked or copied.
+pub(crate) fn write_buffered_segment(
+    path: &Path,
+    registry: &mut FieldRegistry,
+    rows: &[&Record],
+    opts: &Options,
+) -> Result<crate::segment::SegmentSummary> {
+    let mut packed: Vec<(usize, Record)> = Vec::new();
+    if registry.is_full() {
+        for (i, r) in rows.iter().enumerate() {
+            let fits = r
+                .fields
+                .iter()
+                .all(|(n, v)| registry.resolve(n, v.value_type()).is_some());
+            if !fits {
+                let mut copy = Record::clone(r);
+                Store::pack_overflow(registry, &mut copy);
+                packed.push((i, copy));
+            }
+        }
+    }
+    let mut rows: Vec<&Record> = rows.to_vec();
+    for (i, r) in &packed {
+        rows[*i] = r;
+    }
+    write_segment(path, &rows, opts.zstd_level, opts.chunk_rows)
+}
+
 /// Maps the manifest's segments, checking each against its entry.
 pub(crate) fn open_segments(dir: &Path, manifest: &Manifest) -> Result<Vec<Arc<Segment>>> {
     let mut segments = Vec::with_capacity(manifest.segments.len());
@@ -744,7 +756,7 @@ pub(crate) fn stats_of(manifest: &Manifest, buffer: &[Arc<Record>], wal_bytes: u
 }
 
 /// `n + 1`, or an error once a counter read from disk is exhausted.
-fn bump(n: u64, what: &str) -> Result<u64> {
+pub(crate) fn bump(n: u64, what: &str) -> Result<u64> {
     n.checked_add(1)
         .ok_or_else(|| StoreError::InvalidArgument(format!("{what} space exhausted")))
 }
@@ -754,7 +766,7 @@ fn bump(n: u64, what: &str) -> Result<u64> {
 ///
 /// A record whose field names and types match the previous record's, in
 /// order (the usual case), registers nothing new and is skipped.
-fn register_fields(registry: &mut FieldRegistry, records: &[Record]) {
+pub(crate) fn register_fields(registry: &mut FieldRegistry, records: &[Record]) {
     let mut prev: Option<&Record> = None;
     for r in records {
         let same = prev.is_some_and(|p| {

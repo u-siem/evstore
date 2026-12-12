@@ -10,6 +10,8 @@
 | `SinkAck(sink)` | Ack after the named replication sink confirms the records ([§3.5](07-replication-channel.md)); combinable with any WAL class | Survives loss of this instance, as far as the sink's own guarantees go |
 | `SourceCheckpoint` | No WAL; the replayable source offset (Kafka, tailed file) is stored in the manifest at each flush | Re-read from the source |
 
+**MVP:** `SealOnly` exists as `SealedWriter` (a store written once, no WAL; the buffer stays in memory and becomes segments at `flush_bytes`; the manifest at `finish` is the seal). An unfinished store has no manifest, which plays the part of `Incomplete`. The other classes are `Store` with `SyncPolicy` (`Wal(interval)` or `WalSync`-like `Always`). See [decisions](../decisions.md).
+
 **Coordinated group sync**: writers only `write()` and mark the tenant dirty. A coordinator flushes all dirty tenant WALs in **rounds**:
 - **Linux**: `syncfs` when many tenants are dirty, `io_uring` `fdatasync` when few;
 - **macOS**: per-file `fsync`, then one `F_FULLFSYNC`;

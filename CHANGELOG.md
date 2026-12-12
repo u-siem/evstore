@@ -9,6 +9,15 @@ with no prefix (`0.1.0`).
 
 ### Added
 
+- `SealedWriter`: writes a new store in one go, without a WAL, for data
+  with another source of truth (a sandbox run, a bulk import). Records are
+  buffered and written as a segment at each `flush_bytes`; `finish` commits
+  the only manifest. Until then the directory has no manifest, so a crash
+  or a dropped writer leaves nothing `ReadOnlyStore` would open and
+  `Store::open` starts empty. The segments are the ones a `Store` flush
+  writes. On tmpfs, a 525k-event sandbox run is written in 1.34–1.39 s,
+  against 1.61–1.67 s through `Store::append` (2.4–2.5 s before the faster
+  segment builds).
 - `ReadOnlyStore`: opens a store directory for reading with a shared lock,
   so several readers (in one process or several) can hold it at once. It
   writes nothing: no directory, lock file or WAL is created, a torn WAL
