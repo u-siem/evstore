@@ -43,7 +43,7 @@ pub struct Options {
     /// Largest compaction output, in rows (`None`, the default: no cap).
     ///
     /// A merge holds its output's dictionaries and postings in memory, so
-    /// its peak grows with the rows it writes (about 9–79 bytes per row
+    /// its peak grows with the rows it writes (up to about 120 bytes per row
     /// measured, docs/spikes/08-compaction-memory.md). With a cap, merges
     /// take the oldest segments only while their rows fit, and segments over
     /// half the cap are never merged again. Flushes are not capped, and a

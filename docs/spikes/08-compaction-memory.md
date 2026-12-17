@@ -1,7 +1,7 @@
 # Spike 08: compaction memory, and a proposal to bound it
 
 - **Date**: 2026-12-17
-- **Status**: **proposal, not implemented**. Awaiting a choice between the options below.
+- **Status**: **option 1 implemented, opt-in** (`Options::compaction_max_rows`, default `None`). Option 2 deferred.
 - **Trigger**: atisbo M1a RSS diagnosis (handoff `/srv/codespace/usiem/evstore-compaction-handoff.md`). Constraint shared with atisbo (forensic-rs ADR-0008): memory must not grow with evidence size; disk may.
 - **Code**: a scratch harness over the public API (`Store::append`, `Store::maintain`) with a counting global allocator, at commit `feecf92` (format v3). Not kept in `spikes/` (same practice as spike 07).
 - **Machine**: Intel Xeon E5-2696 v4 (archolos), Linux, `/srv` SSD, release build, one thread, host shared with other work.
@@ -39,7 +39,7 @@ Verified against the code at `feecf92` (every line the handoff cites is still cu
 
 - The level-3 merge took 77–80 s (7.6 µs per row).
 - The store is 210–215 MB for 10.24M rows: **about 21 bytes per row on disk**.
-- **The transient is linear in output rows.** Here it costs 9, 36 and 79 bytes per output row, depending on how much of the data is dictionary strings with many values.
+- **The transient grows with output rows.** The 10.24M-row merges cost 9, 36 and 79 bytes per output row, depending on how much of the data is dictionary strings with many values. Later 1.28M-row merges in the *p* = 10 % run cost up to 116 bytes per row (see the capped run below): a merge's cost also grows with the distinct values it holds, so ~120 bytes per row is the budget figure on this data.
 - **Postings, not the hash set, are the larger term.** In a separate micro-measure (uniform draws), 10.24M rows spread over 205k–1.02M codes take:
 
   | | 205k codes | 1.02M codes |
@@ -67,6 +67,23 @@ Verified against the code at `feecf92` (every line the handoff cites is still cu
   - Spike 07 had found the reverse risk: one very large segment doubles selective-page cost.
   - Both layouts are smaller than a 2M cap would give (1–2M-row segments against up to 10M), but the 8× ratio in segment count is the same.
 
+## Capped run (after implementation)
+
+The *p* = 10 % run again (20,000-row flushes, 512 flushes, 10.24M rows), with `compaction_max_rows: Some(2_000_000)`, at commit `e44b990`:
+
+| flush | merges | largest output | peak |
+|---|---:|---:|---:|
+| 8 | 1 | 160k | 21.1 MB |
+| 64 | 2 | 1.28M | 103.8 MB |
+| 128 | 2 | 1.28M | 127.3 MB |
+| 256 | 2 | 1.28M | 135.9 MB |
+| 384 | 2 | 1.28M | 147.3 MB |
+| 512 | 2 | 1.28M | 148.6 MB |
+
+- **No 10.24M-row merge.** The 1.28M-row level-2 segments are full (over 1M rows, half the cap), so the uncapped run's 810 MB level-3 merge never happens.
+- **The peak levels off at about 149 MB.** Each level-2 merge holds more distinct `dp.value`s than the one before, as the uniform reuse draws spread over a larger pool, and that converges. Uncapped, the same merges cost the same, but the level-3 merge then reached 810 MB.
+- **8 segments at the end** (8 × 1.28M rows), against 1 uncapped.
+
 ## Options
 
 ### 1. Cap the compaction output (recommended now)
@@ -79,7 +96,7 @@ A new `Options::compaction_max_rows: Option<u64>` (named like `compaction_fanout
 
 Bounds:
 
-- **Merge transient ≤ cap × (9–79 bytes)** on the data above, whatever the day's volume. The same cap bounds what one query decodes per segment.
+- **Merge transient ≤ cap × ~120 bytes** on the data above (measured up to 116 bytes per row), whatever the day's volume. The same cap bounds what one query decodes per segment.
 - **Segments per day ≤ 2 × day rows / cap + (fanout − 1) × MAX_LEVEL.** At 100M rows a day and a 2M cap, that is ≤ 121 files (≤ 71 at 4M).
 - **No format or manifest change, no rewrite of existing data.** Lowering the cap leaves today's big level-3 segments as they are (full). Raising it makes smaller segments eligible again. Readers are unaffected.
 - **Write amplification unchanged or lower**: a row is still rewritten at most `MAX_LEVEL` times.
@@ -121,11 +138,11 @@ Costs: several hundred lines, a new streaming block writer, a second merge path 
 
 ## Recommendation
 
-1. **Option 1 now, opt-in (default `None`).** usiemd (homelab SIEM, `Store` + `maintain` through usiem-query) keeps today's layout, so group-bys over many groups such as `stats by src_ip` do not slow down. terrario-server is unaffected either way: `SealedWriter` and `ReadOnlyStore` never compact. atisbo sets its own budget: 2M rows is at most ~160 MB on the heaviest data here, ~75 MB at *p* = 2 %, ~20 MB on plain-heavy data.
+1. **Option 1 now, opt-in (default `None`).** usiemd (homelab SIEM, `Store` + `maintain` through usiem-query) keeps today's layout, so group-bys over many groups such as `stats by src_ip` do not slow down. terrario-server is unaffected either way: `SealedWriter` and `ReadOnlyStore` never compact. atisbo sets its own budget: budget about 120 bytes per row of cap on the heaviest data here (2M rows: ~240 MB at most; measured 149 MB with 20k-row flushes, below).
 2. **2a later, only if larger segments are wanted.** It is self-contained and removes the biggest term with no format change.
 3. **2b and 2c only together**, and only if the 256 MB–2 GB target is still wanted.
 
-## Open questions for the owner
+## Decided (2026-12-17)
 
-- Default cap: `None` (opt-in, recommended after the group-by measurement) or `Some(2M)` (bounded by default; the homelab SIEM gets more, smaller segments and slower group-bys over many groups on days above the cap)?
-- Rows only, or also a bytes cap? Rows track the transient. On-disk bytes depend on compression and do not predict it.
+- Default cap: `None` (opt-in), after the group-by measurement.
+- Rows only, no bytes cap: rows track the transient, compressed bytes do not.
