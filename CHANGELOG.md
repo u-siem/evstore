@@ -9,6 +9,19 @@ with no prefix (`0.1.0`).
 
 ### Added
 
+- Opt-in cap on compaction output: `Options::compaction_max_rows`
+  (default `None`, unchanged behaviour). A merge holds its output's
+  dictionaries and postings in memory, so its peak grows with the rows it
+  writes. On atisbo-shaped rows a 10.24M-row level-3 merge peaked at
+  810 MB of heap, growing with output rows
+  ([spike 08](docs/spikes/08-compaction-memory.md)). With a cap, merges
+  take the oldest segments only while their rows fit, and segments over
+  half the cap are not merged again, so the peak is bounded by the cap.
+  The cost is more, smaller segments on busy days: group-bys over many
+  groups were 2× slower on 8× more segments (other queries were as fast
+  or faster). **Breaking** for struct literals: `Options` has a new
+  public field, so write `..Options::default()`.
+
 - Exact string matching: `FieldOp::EqExact` and `FieldOp::InExact` compare
   strings byte for byte (other types as `Eq`/`In`). They use the same
   dictionaries, zone maps and postings, so exact filters on dictionary

@@ -20,6 +20,7 @@
 
 ## 8.3 Segment size limits (adopted; tenant shards removed by the library simplification)
 - **Target merged segment size**: 256 MB–2 GB; **hard cap ~4 GB** (keeps mmap, upload, copy and verification manageable).
+- **MVP (2026-12-17)**: merges hold their output's dictionaries and postings in memory (up to ~120 B per output row), so the target above needs the streaming merge of [spike 08](../spikes/08-compaction-memory.md). Until then, merged segments are bounded only by `MAX_LEVEL`, or by `Options::compaction_max_rows` when set.
 - **A sealed tenant above the cap** (rare: roughly tens of millions of events) becomes **several sealed files**, with the manifest in the last one. It is still self-contained and still one directory record.
 - **A tenant too large for one instance** is split by the application into several tenants and federated outside ([§3.5](07-replication-channel.md)).
 

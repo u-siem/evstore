@@ -40,6 +40,16 @@ pub struct Options {
     pub compact_zstd_level: i32,
     /// Segments of one day and level merged at once.
     pub compaction_fanout: usize,
+    /// Largest compaction output, in rows (`None`, the default: no cap).
+    ///
+    /// A merge holds its output's dictionaries and postings in memory, so
+    /// its peak grows with the rows it writes (a fixed ~10–20 MB plus up to
+    /// about 120 bytes per row measured, docs/spikes/08-compaction-memory.md). With a cap, merges
+    /// take the oldest segments only while their rows fit, and segments over
+    /// half the cap are never merged again. Flushes are not capped, and a
+    /// cap below two flushes' rows stops merging altogether. More, smaller
+    /// segments make group-bys over many groups slower.
+    pub compaction_max_rows: Option<u64>,
     /// What `maintain` drops.
     pub retention: RetentionPolicy,
     /// Cache decompressed blocks of this store's segments, charged to this
@@ -58,6 +68,7 @@ impl Default for Options {
             zstd_level: 3,
             compact_zstd_level: 9,
             compaction_fanout: 8,
+            compaction_max_rows: None,
             retention: RetentionPolicy::default(),
             block_cache: None,
         }
@@ -412,9 +423,11 @@ impl Store {
             report.flushed = true;
         }
         report.segments_dropped = self.apply_retention(now_ns)?;
-        while let Some(ids) =
-            retention::compaction_pick(&self.manifest.segments, self.opts.compaction_fanout)
-        {
+        while let Some(ids) = retention::compaction_pick(
+            &self.manifest.segments,
+            self.opts.compaction_fanout,
+            self.opts.compaction_max_rows,
+        ) {
             self.compact(&ids)?;
             report.compactions += 1;
         }
@@ -851,6 +864,15 @@ mod tests {
         store.search(&q).unwrap().map(|r| r.unwrap().ts).collect()
     }
 
+    /// `(day - 20_000, level)` of every live segment, oldest first.
+    fn levels(store: &Store) -> Vec<(i64, u8)> {
+        store
+            .segment_entries()
+            .iter()
+            .map(|e| (e.day - 20_000, e.level))
+            .collect()
+    }
+
     fn small() -> Options {
         Options {
             sync: SyncPolicy::Always,
@@ -1055,12 +1077,7 @@ mod tests {
         let report = s.maintain(day0 + DAY_NS + 1).unwrap();
         assert_eq!(report.compactions, 1);
         assert_eq!(report.segments_dropped, 0);
-        let levels: Vec<(i64, u8)> = s
-            .segment_entries()
-            .iter()
-            .map(|e| (e.day - 20_000, e.level))
-            .collect();
-        assert_eq!(levels, vec![(0, 0), (0, 0), (1, 0), (0, 1)]);
+        assert_eq!(levels(&s), vec![(0, 0), (0, 0), (1, 0), (0, 1)]);
         assert_eq!(all(&s, Order::Asc), expected);
         assert_eq!(s.len(), 201);
         drop(s);
@@ -1083,6 +1100,48 @@ mod tests {
             })
             .count();
         assert_eq!(segment_files, 0);
+    }
+
+    #[test]
+    fn capped_compaction_stops_at_cap() {
+        let dir = TempDir::new("store-capped");
+        // fanout 2, cap 100: four 40-row flushes on one day merge pairwise
+        // into two 80-row level-1 segments (each > 50, so full); no level 2.
+        let opts = Options {
+            compaction_fanout: 2,
+            compaction_max_rows: Some(100),
+            ..small()
+        };
+        let mut s = Store::open(dir.path(), opts.clone()).unwrap();
+        let day0 = 20_000 * DAY_NS;
+        let mut expected = Vec::new();
+        for k in 0..4i64 {
+            let rows: Vec<Record> = (0..40).map(|i| rec(i * 10 + k)).collect();
+            expected.extend(rows.iter().map(|r| r.ts));
+            s.append(rows).unwrap();
+            s.flush_at(day0 + k).unwrap();
+        }
+        expected.sort_unstable();
+        let report = s.maintain(day0 + 10).unwrap();
+        assert_eq!(report.compactions, 2);
+        assert_eq!(levels(&s), vec![(0, 1), (0, 1)]);
+        assert_eq!(all(&s, Order::Asc), expected);
+        drop(s);
+
+        // Reopened without a cap, the two level-1 segments merge into one.
+        let mut s = Store::open(
+            dir.path(),
+            Options {
+                compaction_max_rows: None,
+                ..opts
+            },
+        )
+        .unwrap();
+        let report = s.maintain(day0 + 11).unwrap();
+        assert_eq!(report.compactions, 1);
+        assert_eq!(levels(&s), vec![(0, 2)]);
+        assert_eq!(all(&s, Order::Asc), expected);
+        assert_eq!(s.len(), 160);
     }
 
     #[test]
