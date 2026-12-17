@@ -18,7 +18,10 @@
 //! - Compaction is size-tiered inside a day: when a day holds at least
 //!   `fanout` segments of the same level, the oldest `fanout` of them are
 //!   merged into one segment of the next level. Partitions never merge
-//!   across days. Levels stop at [`MAX_LEVEL`].
+//!   across days. Levels stop at [`MAX_LEVEL`]. With
+//!   `Options::compaction_max_rows`, merges take the oldest segments only
+//!   while their rows fit the cap, and segments over half the cap are full
+//!   (never merged again), so a merge's memory is bounded by the cap.
 //! - Quotas, disk watermarks and legal hold are deferred.
 
 use std::time::Duration;
@@ -79,11 +82,21 @@ pub(crate) fn expired(
 }
 
 /// The next group of segment ids to merge, oldest first, if any.
-pub(crate) fn compaction_pick(segments: &[SegmentEntry], fanout: usize) -> Option<Vec<u64>> {
+///
+/// With `max_rows`, a segment over half the cap is full and never merged,
+/// and a group takes its oldest segments only while their summed rows stay
+/// within the cap (at least two always fit).
+pub(crate) fn compaction_pick(
+    segments: &[SegmentEntry],
+    fanout: usize,
+    max_rows: Option<u64>,
+) -> Option<Vec<u64>> {
     let fanout = fanout.max(2);
+    let eligible =
+        |s: &&SegmentEntry| s.level < MAX_LEVEL && max_rows.is_none_or(|cap| s.rows <= cap / 2);
     let mut keys: Vec<(i64, u8)> = segments
         .iter()
-        .filter(|s| s.level < MAX_LEVEL)
+        .filter(eligible)
         .map(|s| (s.day, s.level))
         .collect();
     keys.sort_unstable();
@@ -91,12 +104,27 @@ pub(crate) fn compaction_pick(segments: &[SegmentEntry], fanout: usize) -> Optio
     for (day, level) in keys {
         let mut group: Vec<&SegmentEntry> = segments
             .iter()
+            .filter(eligible)
             .filter(|s| s.day == day && s.level == level)
             .collect();
-        if group.len() >= fanout {
-            group.sort_by_key(|s| s.id);
-            return Some(group.into_iter().take(fanout).map(|s| s.id).collect());
+        if group.len() < fanout {
+            continue;
         }
+        group.sort_by_key(|s| s.id);
+        let Some(cap) = max_rows else {
+            return Some(group.into_iter().take(fanout).map(|s| s.id).collect());
+        };
+        let mut rows = 0u64;
+        let picked: Vec<u64> = group
+            .into_iter()
+            .take(fanout)
+            .take_while(|s| {
+                rows = rows.saturating_add(s.rows);
+                rows <= cap
+            })
+            .map(|s| s.id)
+            .collect();
+        return Some(picked);
     }
     None
 }
@@ -114,6 +142,13 @@ mod tests {
             ts_max: 0,
             bytes: 1,
             level,
+        }
+    }
+
+    fn seg_rows(id: u64, day: i64, level: u8, rows: u64) -> SegmentEntry {
+        SegmentEntry {
+            rows,
+            ..seg(id, day, level)
         }
     }
 
@@ -154,12 +189,57 @@ mod tests {
     #[test]
     fn tiered_picks() {
         let mut segs: Vec<SegmentEntry> = (1..=3).map(|i| seg(i, 5, 0)).collect();
-        assert_eq!(compaction_pick(&segs, 4), None);
+        assert_eq!(compaction_pick(&segs, 4, None), None);
         segs.push(seg(4, 6, 0));
-        assert_eq!(compaction_pick(&segs, 4), None, "days never mix");
+        assert_eq!(compaction_pick(&segs, 4, None), None, "days never mix");
         segs.push(seg(5, 5, 0));
-        assert_eq!(compaction_pick(&segs, 4), Some(vec![1, 2, 3, 5]));
+        assert_eq!(compaction_pick(&segs, 4, None), Some(vec![1, 2, 3, 5]));
         let top: Vec<SegmentEntry> = (1..=5).map(|i| seg(i, 5, MAX_LEVEL)).collect();
-        assert_eq!(compaction_pick(&top, 4), None);
+        assert_eq!(compaction_pick(&top, 4, None), None);
+    }
+
+    #[test]
+    fn capped_pick_fills_to_cap() {
+        let segs: Vec<_> = (1..=8).map(|i| seg_rows(i, 5, 0, 300)).collect();
+        assert_eq!(compaction_pick(&segs, 8, Some(1000)), Some(vec![1, 2, 3]));
+        assert_eq!(compaction_pick(&segs, 8, None), Some((1..=8).collect()));
+    }
+
+    #[test]
+    fn capped_pick_stops_at_first_overflow() {
+        let rows = [400, 200, 450, 100, 100, 100, 100, 100];
+        let segs: Vec<_> = (1..=8)
+            .zip(rows)
+            .map(|(i, r)| seg_rows(i, 5, 0, r))
+            .collect();
+        assert_eq!(compaction_pick(&segs, 8, Some(1000)), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn capped_full_segments_never_merge() {
+        // 600 > 1000 / 2: full, and not counted toward the fanout.
+        let mut segs: Vec<_> = (1..=8).map(|i| seg_rows(i, 5, 0, 600)).collect();
+        assert_eq!(compaction_pick(&segs, 8, Some(1000)), None);
+        segs.truncate(1);
+        segs.extend((2..=8).map(|i| seg_rows(i, 5, 0, 10)));
+        assert_eq!(
+            compaction_pick(&segs, 8, Some(1000)),
+            None,
+            "7 eligible < fanout 8"
+        );
+    }
+
+    #[test]
+    fn two_eligible_always_fit() {
+        let segs: Vec<_> = (1..=4).map(|i| seg_rows(i, 5, 0, 500)).collect();
+        assert_eq!(compaction_pick(&segs, 4, Some(1000)), Some(vec![1, 2]));
+        assert_eq!(compaction_pick(&segs, 4, Some(1001)), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn cap_zero_never_merges() {
+        let segs: Vec<_> = (1..=8).map(|i| seg_rows(i, 5, 0, 1)).collect();
+        assert_eq!(compaction_pick(&segs, 2, Some(0)), None);
+        assert_eq!(compaction_pick(&segs, 2, Some(1)), None);
     }
 }

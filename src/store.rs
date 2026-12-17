@@ -413,7 +413,7 @@ impl Store {
         }
         report.segments_dropped = self.apply_retention(now_ns)?;
         while let Some(ids) =
-            retention::compaction_pick(&self.manifest.segments, self.opts.compaction_fanout)
+            retention::compaction_pick(&self.manifest.segments, self.opts.compaction_fanout, None)
         {
             self.compact(&ids)?;
             report.compactions += 1;
