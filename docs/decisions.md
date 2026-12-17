@@ -28,7 +28,7 @@
 | Full disk | Backpressure; never circular overwrite |
 | Packing threshold | Cost-based per file using catalog compression profiles; **fallback ~100 events per schema** (measured best, [spike 02](spikes/02-compression-by-tenant-size.md)); hysteresis |
 | Text indexes | Mode declared by the schema; none on small segments; opt-in trigram for `substring` fields |
-| Segment limits | 256 MB–2 GB target, ~4 GB cap; huge tenants split by the application |
+| Segment limits | 256 MB–2 GB target, ~4 GB cap; huge tenants split by the application. MVP: merged segments are bounded by `MAX_LEVEL`, or by `compaction_max_rows` when set; the target needs the streaming merge (see Compaction memory, 2026-12-17) |
 | Failure behaviour | Local recovery + replication semantics; [§8.4](design/09-design-details.md) is the contract |
 | Aggregations | Tiered (metadata → code histograms → codes → vectorized); own kernels, Arrow-compatible blocks |
 | WAL encryption | AES-256-GCM via **`ring`**, behind an internal trait (swappable, e.g. `aws-lc-rs` for FIPS); fresh key per WAL life, counter nonce. Measured ~10 GB/s, 1–4% of the ingest budget ([spike 03](spikes/03-wal-encryption.md)) |

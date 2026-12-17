@@ -13,7 +13,7 @@ with no prefix (`0.1.0`).
   (default `None`, unchanged behaviour). A merge holds its output's
   dictionaries and postings in memory, so its peak grows with the rows it
   writes. On atisbo-shaped rows a 10.24M-row level-3 merge peaked at
-  810 MB of heap, linear in output rows
+  810 MB of heap, growing with output rows
   ([spike 08](docs/spikes/08-compaction-memory.md)). With a cap, merges
   take the oldest segments only while their rows fit, and segments over
   half the cap are not merged again, so the peak is bounded by the cap.

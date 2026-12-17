@@ -96,8 +96,8 @@ A new `Options::compaction_max_rows: Option<u64>` (named like `compaction_fanout
 
 Bounds:
 
-- **Merge transient ≤ cap × ~120 bytes** on the data above (measured up to 116 bytes per row), whatever the day's volume. The same cap bounds what one query decodes per segment.
-- **Segments per day ≤ 2 × day rows / cap + (fanout − 1) × MAX_LEVEL.** At 100M rows a day and a 2M cap, that is ≤ 121 files (≤ 71 at 4M).
+- **Merge transient ≤ a fixed ~10–20 MB + cap × ~120 bytes** on the data above (measured up to 116 bytes per row on 1.28M-row merges), whatever the day's volume. Small merges cost more per row (132 bytes per row at 160k rows), mostly the fixed part (compression context, buffers). The same cap bounds what one query decodes per segment.
+- **Segments per day ≤ 2 × day rows / cap + (fanout − 1) × MAX_LEVEL**, for caps up to 2 × 512 flushes' rows. At 100M rows a day and a 2M cap, that is ≤ 121 files (≤ 71 at 4M). With a larger cap, level-3 segments of 512 flushes set the count, as without a cap.
 - **No format or manifest change, no rewrite of existing data.** Lowering the cap leaves today's big level-3 segments as they are (full). Raising it makes smaller segments eligible again. Readers are unaffected.
 - **Write amplification unchanged or lower**: a row is still rewritten at most `MAX_LEVEL` times.
 
@@ -105,8 +105,8 @@ Costs:
 
 - More segments per busy day: more mapped files and per-segment planning per query. The query bench shows little per-row cost; very many-day stores multiply it.
 - Memory still grows with the cap. The cap is a budget knob, not a structural fix.
-- A cap below about 4 flushes stops all merging: every flush is already full.
-- The decisions row "Segment limits" (256 MB–2 GB target) must be amended to "set by memory, `compaction_max_rows`".
+- A cap below 2 flushes' rows stops all merging: every flush is already full. Between 2 and 4 flushes, only level-0 merges happen, once.
+- The decisions row "Segment limits" (256 MB–2 GB target) is amended to point at the compaction-memory decisions.
 
 Size: about 60–100 lines in `retention.rs` and `store.rs`, unit tests on `compaction_pick`, a store test, a CHANGELOG entry (adding a public `Options` field breaks struct literals, as the block cache's field did), and the decisions and §8.3 updates. Then rerun this harness to show the peak flat past the cap.
 
