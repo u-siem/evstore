@@ -1,6 +1,6 @@
 [package]
 name = "usiem-evstore"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Embedded, schema-aware, multi-tenant event store library for uSIEM: physically isolated tenants, fast ingest, compact storage and search."

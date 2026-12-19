@@ -7,6 +7,8 @@ with no prefix (`0.1.0`).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
 ### Added
 
 - Opt-in cap on compaction output: `Options::compaction_max_rows`
@@ -145,5 +147,6 @@ First public release.
   buckets).
 - Feature `failpoints`: test-only crash injection.
 
-[Unreleased]: https://github.com/u-siem/evstore/compare/0.1.0...HEAD
+[Unreleased]: https://github.com/u-siem/evstore/compare/0.2.0...HEAD
+[0.2.0]: https://github.com/u-siem/evstore/releases/tag/0.2.0
 [0.1.0]: https://github.com/u-siem/evstore/releases/tag/0.1.0
